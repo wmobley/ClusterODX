@@ -192,6 +192,23 @@ const HOST='c301-001.ls6.tacc.utexas.edu';
         failed=(await call(service,'POST',`/splat/task/${id2}/sync`,{})).body;
         assert.strictEqual(failed.state,'failed');assert.strictEqual(failed.error.code,'training_failed');
         assert.strictEqual(stops,0);
+
+        // A job Tapis holds (BLOCKED, e.g. quota) is reported as such instead of "Waiting for GPU worker",
+        // and a job Tapis aborts before SLURM ever ran it carries Tapis's reason, not a worker message.
+        jobStatus='BLOCKED';workerInfo=null;
+        const third=newRun();
+        const created3=await call(service,'POST','/splat/task/new',third);
+        assert.strictEqual(created3.status,202);const id3=created3.body.uuid;
+        job.lastMessage='JOBS_QUOTA_MAX_USER_JOBS Job exceeds the maximum number of jobs per user (1) on system ls6.\n';
+        let held=(await call(service,'POST',`/splat/task/${id3}/sync`,{})).body;
+        assert.strictEqual(held.state,'queued');assert.strictEqual(held.phase,'Held by Tapis: job quota exceeded');
+        assert.strictEqual(held.tapis_status,'BLOCKED');assert(held.phase.length<=64);
+        jobStatus='FAILED';job.lastMessage='JOBS_RECOVERY_EXPIRED Job recovery record expired because TIME_EXPIRED while servicing condition QUOTA_EXCEEDED.';
+        held=(await call(service,'POST',`/splat/task/${id3}/sync`,{})).body;
+        assert.strictEqual(held.state,'failed');assert.strictEqual(held.phase,'Aborted by Tapis before it ran');
+        assert.strictEqual(held.error.code,'training_failed');
+        assert(held.error.message.startsWith('Tapis aborted the GPU job before it ran. Tapis: JOBS_RECOVERY_EXPIRED'),held.error.message);
+        delete job.lastMessage;
     } finally {service.close();}
 
     // Registration before the Tapis job UUID is recorded must be retried (409), never accepted

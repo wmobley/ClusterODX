@@ -17,12 +17,18 @@ const defaults = {
 };
 // Operator-facing log lines. Never pass tokens, secrets or request bodies here.
 const log = (level, message) => { try { require('./logger')[level]('[NODESPLAT] ' + message); } catch (_) { /* logging must never break a request */ } };
+// Short, single-line, token-free text for logs and user-facing phases.
+const scrub = text => String(text || '').replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[token]').replace(/\s+/g, ' ').trim().slice(0, 300);
 // Tapis explains a rejected request in response.data.message; keep a short, token-free version of it.
 const tapisDetail = error => {
     const data = error && error.response && error.response.data;
-    const message = data && typeof data.message === 'string' ? data.message : '';
-    return message.replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[token]').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 300);
+    return scrub(data && typeof data.message === 'string' ? data.message : '');
 };
+// Why a request to the worker or Tapis failed, without the request itself.
+const failureReason = error => error && (error.code || (error.response && `HTTP ${error.response.status}`) || scrub(error.message)) || 'unknown error';
+// A BLOCKED Tapis job never reached the scheduler: Tapis is holding it (quota, recovery...). WebODM shows at most
+// 64 characters of a phase, so keep it short and put the full reason in the log.
+const blockedPhase = detail => /QUOTA/i.test(detail) ? 'Held by Tapis: job quota exceeded' : 'Held by Tapis (BLOCKED)';
 const TERMINAL = new Set(['ready','failed','canceled']);
 const random = () => crypto.randomBytes(32).toString('base64url');
 const uuid = () => require('uuid/v4')();
@@ -76,6 +82,7 @@ class SplatTasks {
         this.requestWorker=dependencies.workerRequest || workerRequest;
         this.sessions=new Map();
         this.operations=new Map();
+        this.unreachable=new Set(); // task UUIDs whose worker failed its last poll (logged once per outage)
         if(this.config.enabled) {
             this.profile=Object.assign({},this.profile,resolveRoots(this.profile,dependencies.sharedPathMappings));
             const required=['baseUrl','tenantId','appId','appVersion','executionSystemId','archiveSystemId','queue','allocation','coresPerNode','memoryMB','maxMinutes','inputRoot','outputRoot','callbackUrl','workerBindHost','workerPort'];
@@ -114,7 +121,7 @@ class SplatTasks {
         return record;
     }
     view(r) {
-        return {uuid:r.uuid,run_id:r.run_id,state:r.state,phase:r.phase,worker_status:r.worker_status||null,progress:r.progress||null,cancel_pending:!!r.cancel_pending,tapis_job_uuid:r.tapis_job_uuid||null,error:r.error||null,updated_at:r.updated_at};
+        return {uuid:r.uuid,run_id:r.run_id,state:r.state,phase:r.phase,worker_status:r.worker_status||null,progress:r.progress||null,cancel_pending:!!r.cancel_pending,tapis_job_uuid:r.tapis_job_uuid||null,tapis_status:r.tapis_status||null,error:r.error||null,updated_at:r.updated_at};
     }
     save(r) { return this.store.save(r); }
     async serialize(id,operation) {
@@ -185,23 +192,32 @@ class SplatTasks {
     async registerWorker(reg) {
         if(!this.config.enabled) fail(404,'disabled','NodeSplat training is disabled.');
         const token=typeof reg.nodeToken==='string'?reg.nodeToken:'';
-        const denied=()=>fail(403,'invalid_registration','Worker registration is not authorized.');
-        if(!UUID.test(reg.registrationUuid||'')) denied();
+        const who=`task ${UUID.test(reg.registrationUuid||'')?reg.registrationUuid:'?'} from ${reg.hostname||'?'}:${reg.port||'?'}`;
+        // The worker only ever sees a 403; the reason (never the token) goes to the operator log.
+        const denied=reason=>{ log('warn',`registration denied for ${who}: ${reason}`); fail(403,'invalid_registration','Worker registration is not authorized.'); };
+        const refused=(status,code,message,reason)=>{ log('warn',`registration refused for ${who}: ${reason||message}`); fail(status,code,message); };
+        if(!UUID.test(reg.registrationUuid||'')) denied('malformed task id');
         return this.serialize(reg.registrationUuid,async()=>{
             const r=this.store.get(reg.registrationUuid);
-            if(!r) denied();
-            if(!r.tapis_job_uuid) fail(409,'job_not_bound','The GPU job is not recorded yet; retry registration.');
-            if(typeof reg.tapisJobUuid!=='string' || reg.tapisJobUuid!==r.tapis_job_uuid || r.revoked || r.lease_expires_at<Date.now() || TERMINAL.has(r.state) || !token || !same(hash(token),r.api_hash)) denied();
-            if(!/^[A-Za-z0-9.-]{1,253}$/.test(reg.hostname||'') || !Number.isInteger(reg.port) || reg.port<1 || reg.port>65535) fail(400,'invalid_registration','Invalid worker address.');
+            if(!r) denied('no such task');
+            if(!r.tapis_job_uuid) { log('info',`registration deferred for ${who}: Tapis job not recorded yet`); fail(409,'job_not_bound','The GPU job is not recorded yet; retry registration.'); }
+            if(typeof reg.tapisJobUuid!=='string' || reg.tapisJobUuid!==r.tapis_job_uuid) denied(`Tapis job mismatch (expected ${r.tapis_job_uuid})`);
+            if(r.revoked) denied('task revoked');
+            if(r.lease_expires_at<Date.now()) denied('worker lease expired');
+            if(TERMINAL.has(r.state)) denied(`task already ${r.state}`);
+            if(!token || !same(hash(token),r.api_hash)) denied('worker token mismatch');
+            if(!/^[A-Za-z0-9.-]{1,253}$/.test(reg.hostname||'') || !Number.isInteger(reg.port) || reg.port<1 || reg.port>65535) refused(400,'invalid_registration','Invalid worker address.');
             const url=`http://${reg.hostname}:${reg.port}/`;
-            if(r.worker_url && r.worker_url!==url) fail(409,'worker_conflict','Worker identity cannot change.');
+            if(r.worker_url && r.worker_url!==url) refused(409,'worker_conflict','Worker identity cannot change.',`already bound to ${r.worker_url}`);
             this.sessions.set(r.uuid,token);
             if(r.worker_started) return {success:true,uuid:r.uuid};
-            const info=await this.requestWorker(url,'/info',token);
-            if(info.engine!=='nodesplat' || !Array.isArray(info.capabilities) || !info.capabilities.includes('opensplat-webodm-v1')) fail(409,'worker_capability','Worker does not support this training profile.');
+            let info;
+            try { info=await this.requestWorker(url,'/info',token); }
+            catch(error) { log('warn',`registration for ${who}: cannot reach the worker at ${url}: ${failureReason(error)}`); throw error; }
+            if(info.engine!=='nodesplat' || !Array.isArray(info.capabilities) || !info.capabilities.includes('opensplat-webodm-v1')) refused(409,'worker_capability','Worker does not support this training profile.');
             r.worker_url=url; r.last_heartbeat=Date.now(); this.save(r);
             const result=await this.requestWorker(url,'/task/new',token,'POST',{run_id:r.run_id,source_task_id:r.source_task_id,manifest_sha256:r.manifest_sha256,settings:r.settings,'set-uuid':r.uuid});
-            if(result.uuid!==r.uuid) fail(409,'worker_identity','Worker task identity does not match.');
+            if(result.uuid!==r.uuid) refused(409,'worker_identity','Worker task identity does not match.');
             r.worker_started=true;
             log('info',`task ${r.uuid}: worker registered at ${url} and started`);
             if(!TERMINAL.has(r.state) && r.state!=='cancel_pending' && r.state!=='result_ready') { r.state='running'; r.phase='Preparing training inputs'; }
@@ -266,7 +282,13 @@ class SplatTasks {
         const token=this.sessions.get(r.uuid);
         if(!r.worker_url || !token || r.revoked) return;
         let info=null;
-        try { info=await this.requestWorker(r.worker_url,`/task/${r.uuid}/info`,token); } catch(_) { /* worker may be starting or gone */ }
+        try {
+            info=await this.requestWorker(r.worker_url,`/task/${r.uuid}/info`,token);
+            if(this.unreachable.delete(r.uuid)) log('info',`task ${r.uuid}: worker ${r.worker_url} is reachable again`);
+        } catch(error) {
+            // The worker may still be starting or already gone; say so once per outage, not on every sync.
+            if(!this.unreachable.has(r.uuid)) { this.unreachable.add(r.uuid); log('warn',`task ${r.uuid}: cannot reach worker ${r.worker_url}: ${failureReason(error)}`); }
+        }
         if(info && typeof info==='object') {
             r.last_heartbeat=Date.now();
             const code=info.status && info.status.code;
@@ -305,17 +327,29 @@ class SplatTasks {
             } else { const response=await this.api(token).get(`/v3/jobs/${encodeURIComponent(r.tapis_job_uuid)}`); job=response.data.result; }
         } catch(error) {
             const status=error.response && error.response.status;
+            if(status!==401) log('warn',`task ${r.uuid}: cannot read Tapis job ${r.tapis_job_uuid||r.job_name}: ${failureReason(error)}`);
             fail(status===401?401:status===403?403:503,status===401?'signin_required':'reconcile_unavailable',status===401?'Please sign in again.':'Cannot reconcile the GPU allocation.');
         }
         if(!job || job.name!==r.job_name || job.appId!==this.profile.appId || job.appVersion!==this.profile.appVersion || (job.owner && job.owner!==r.owner.username)) fail(409,'job_identity','GPU job identity does not match this attempt.');
         const state=job.status;
+        // Tapis's lastMessage says why a job is BLOCKED or FAILED (quota, recovery timeout, SLURM outcome...).
+        const detail=scrub(job.lastMessage);
+        if(r.tapis_status!==state) {
+            log(state==='BLOCKED'||state==='FAILED'?'warn':'info',`task ${r.uuid}: Tapis job ${r.tapis_job_uuid} ${r.tapis_status||'submitted'} -> ${state}${detail?` (${detail})`:''}`);
+            r.tapis_status=state;
+        }
         if(['FINISHED','FAILED','CANCELLED','CANCELED'].includes(state)) {
             if(r.cancel_pending || state==='CANCELLED' || state==='CANCELED') { r.state='canceled'; r.phase='Canceled'; }
             else if(state==='FINISHED' && r.worker_terminal!=='failed') { await this.verifyArtifacts(r); r.state='ready'; r.phase='Training artifacts ready'; }
-            else { r.state='failed'; r.phase='GPU worker failed'; r.error={code:'training_failed',message:'The GPU training worker failed. Inspect its console output.'}; }
-            r.cancel_pending=false; r.revoked=true; this.sessions.delete(r.uuid);
+            else {
+                // A job without a remote (SLURM) id was aborted by Tapis itself and has no console to inspect.
+                const ran=Boolean(job.remoteJobId);
+                r.state='failed'; r.phase=ran?'GPU worker failed':'Aborted by Tapis before it ran';
+                r.error={code:'training_failed',message:`${ran?'The GPU training worker failed. Inspect its console output.':'Tapis aborted the GPU job before it ran.'}${detail?` Tapis: ${detail}`:''}`};
+            }
+            r.cancel_pending=false; r.revoked=true; this.sessions.delete(r.uuid); this.unreachable.delete(r.uuid);
         } else if(r.cancel_pending) { await this.stop(r,token); }
-        else if(r.state!=='result_ready') { r.state=state==='RUNNING'?'running':'queued'; r.phase=r.worker_url?r.phase:'Waiting for GPU worker'; }
+        else if(r.state!=='result_ready') { r.state=state==='RUNNING'?'running':'queued'; r.phase=r.worker_url?r.phase:state==='BLOCKED'?blockedPhase(detail):'Waiting for GPU worker'; }
         this.save(r); return r;
     }
     async stop(r,token) {
@@ -385,6 +419,9 @@ class SplatTasks {
             } else fail(405,'method_not_allowed','Unsupported request method.');
         } catch(error) {
             const safe=error instanceof SplatError?error:new SplatError(503,'unavailable','Training service is temporarily unavailable.');
+            // Callers get a bounded reply; the operator log gets the reason. Lookups of unknown runs (404) are routine.
+            if(!(error instanceof SplatError)) log('error',`${req.method} ${url.pathname}: unexpected ${failureReason(error)}`);
+            else if(safe.status!==404) log(safe.status>=500?'warn':'info',`${req.method} ${url.pathname} -> ${safe.status} ${safe.code}`);
             reply(res,safe.status,{error:{code:safe.code,message:safe.message},uuid:null});
         }
         return true;
