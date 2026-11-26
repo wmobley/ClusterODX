@@ -105,6 +105,18 @@ a restart nothing is resubmitted; an owner `sync` reconciles by unique job name.
 timeout/5xx is `submission_unknown`, never an automatic retry. Console output is read from the
 run's shared output directory, so it remains available after the worker exits.
 
+The ClusterODX log (`[NODESPLAT]` lines) records, per task UUID: the accepted Tapis job UUID or
+the rejection reason, every registration that was denied and why (never the token), the first
+failure and the recovery of each worker poll, each Tapis status transition with Tapis's
+`lastMessage`, and the reason behind a catch-all 503. `sync` responses carry `tapis_status`.
+
+A Tapis job in `BLOCKED` never reached SLURM: Tapis is holding it, typically for a quota
+(`QUOTA_EXCEEDED`) and for up to two days before it fails with `JOBS_RECOVERY_EXPIRED`. The task
+stays `queued` with phase `Held by Tapis: job quota exceeded` (or `Held by Tapis (BLOCKED)`), and
+a job Tapis aborts before it ran fails with `Tapis aborted the GPU job before it ran. Tapis: ...`
+instead of pointing at a worker console that never existed. Note that an app's `maxJobsPerUser`
+counts all of the user's active jobs on the execution system, not only this app's.
+
 ## Troubleshooting
 
 - `signin_required` / 401: the Tapis session is invalid or expired for this tenant.
