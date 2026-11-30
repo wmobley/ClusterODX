@@ -1024,28 +1024,40 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
             // the operator line. The silence is measured from the first sweep that found
             // the node offline (a failed probe zeroes Node.lastRefreshed, so that value
             // cannot be used) and lives in memory: a restart only delays removal.
-            const offline = this.offlineByJob || (this.offlineByJob = new Map());
+            //
+            // Legacy workers (role "worker", the extra replicas of a multi-node job) carry
+            // only nodeData.tapisJobUuid and are not auto-spawned: removing one drops the
+            // node and its routes without a cancel, since the job belongs to its primary.
+            // Several replicas share one job, so offline state is keyed by node, not job.
+            const offline = this.offlineByNode || (this.offlineByNode = new Map());
+            const ownJobId = n => typeof n.getTapisJobId === 'function' ? n.getTapisJobId() : null;
+            const legacyJobId = n => (!ownJobId(n) && n.nodeData && n.nodeData.tapisJobUuid) || null;
             const tapisNodes = typeof nodes.filter === 'function'
-                ? nodes.filter(n => typeof n.getTapisJobId === 'function' && n.getTapisJobId()) : [];
+                ? nodes.filter(n => ownJobId(n) || legacyJobId(n)) : [];
             for (const node of tapisNodes) {
-                const tapisJobId = node.getTapisJobId();
+                const key = String(node);
                 try {
-                    if (node.isOnline()) { offline.delete(tapisJobId); continue; }
-                    const seen = offline.get(tapisJobId) || { ticks: 0, since: now };
+                    if (node.isOnline()) { offline.delete(key); continue; }
+                    const seen = offline.get(key) || { ticks: 0, since: now };
                     seen.ticks += 1;
-                    offline.set(tapisJobId, seen);
+                    offline.set(key, seen);
                     if (seen.ticks < idleTicks || now - seen.since <= idleMs) continue;
-                    const record = this.registry.get(tapisJobId)
-                        || { jobName: null, tapisJobId, owner: null, ownerTenant: null, state: null, queue: null };
-                    await act(record, 'remove offline worker', async () => {
-                        if (await removeAndCleanupNode(node)) offline.delete(tapisJobId);
+                    const tapisJobId = ownJobId(node);
+                    const record = (tapisJobId && this.registry.get(tapisJobId)) || {
+                        jobName: null, tapisJobId: tapisJobId || legacyJobId(node),
+                        owner: (node.nodeData && node.nodeData.tapisJobOwner) || null,
+                        ownerTenant: (node.nodeData && node.nodeData.tapisJobOwnerTenant) || null,
+                        state: null, queue: null
+                    };
+                    await act(record, tapisJobId ? 'remove offline worker' : 'remove offline legacy worker', async () => {
+                        if (await removeAndCleanupNode(node)) offline.delete(key);
                     });
                 } catch (error) {
                     logger.warn(`[TAPIS] vacuum skipped offline check for ${node}: ${error.message}`);
                 }
             }
-            for (const tapisJobId of offline.keys()) {
-                if (!tapisNodes.some(n => n.getTapisJobId() === tapisJobId)) offline.delete(tapisJobId);
+            for (const key of offline.keys()) {
+                if (!tapisNodes.some(n => String(n) === key)) offline.delete(key);
             }
 
             for (const record of this.registry.open()) {
