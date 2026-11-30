@@ -1,8 +1,21 @@
 'use strict';
 const crypto = require('crypto');
 const {UUID} = require('./splatTaskStore');
-// OpenSplat's own default is 30000 iterations; WebODM and NodeSplat enforce the same ceiling.
-const MAX_ITERATIONS = 30000;
+// Training levers, shared with WebODM and NodeSplat: integers only (so every side's canonical JSON agrees),
+// num_iterations and image_size required, the rest optional and defaulted by the worker. A value of 0 for
+// image_size, max_gaussians or densify_until means "let OpenSplat decide".
+const LEVERS = {
+    num_iterations: {min: 1, max: 30000, required: true},                      // OpenSplat's own default is 30000
+    image_size: {min: 0, max: 4096, required: true, minNonZero: 16},
+    sh_degree: {min: 1, max: 3},
+    max_gaussians: {min: 0, max: 20000000, minNonZero: 100000},
+    densify_until: {min: 0, max: 30000, minNonZero: 100},
+    seed_points: {min: 10000, max: 2000000},
+    validate: {min: 0, max: 1}
+};
+const validSettings = s => !!s && typeof s === 'object' && !Array.isArray(s) && Object.keys(s).every(key => LEVERS[key]) &&
+    Object.entries(LEVERS).every(([key, rule]) => s[key] === undefined ? !rule.required :
+        Number.isInteger(s[key]) && s[key] >= rule.min && s[key] <= rule.max && !(rule.minNonZero && s[key] > 0 && s[key] < rule.minNonZero));
 
 class SplatError extends Error {
     constructor(status, code, message) { super(message); this.status = status; this.code = code; }
@@ -21,9 +34,9 @@ function validateRequest(body, config) {
     if (!body || !UUID.test(body.run_id) || !UUID.test(body.source_task_id) || !/^[a-f0-9]{64}$/.test(body.manifest_sha256 || '')) fail(400, 'invalid_input', 'Invalid training input identifiers.');
     if (body.profile_id !== config.profileId) fail(400, 'invalid_profile', 'Unsupported training profile.');
     const s = body.settings;
-    if (!s || !Number.isInteger(s.num_iterations) || s.num_iterations < 1 || s.num_iterations > MAX_ITERATIONS || !Number.isInteger(s.image_size) || (s.image_size !== 0 && (s.image_size < 16 || s.image_size > 4096))) fail(400, 'invalid_settings', 'Invalid training settings.');
+    if (!validSettings(s)) fail(400, 'invalid_settings', 'Invalid training settings.');
     const allowed = ['run_id', 'source_task_id', 'manifest_sha256', 'profile_id', 'settings', 'grant'];
-    if (Object.keys(body).some(key => !allowed.includes(key)) || Object.keys(s).some(key => !['num_iterations','image_size'].includes(key))) fail(400, 'invalid_input', 'Unexpected training fields.');
+    if (Object.keys(body).some(key => !allowed.includes(key))) fail(400, 'invalid_input', 'Unexpected training fields.');
     return hash(canonical({run_id: body.run_id, source_task_id: body.source_task_id, manifest_sha256: body.manifest_sha256, profile_id: body.profile_id, settings: s}));
 }
 function verifyGrant(grant, body, owner, config, replay = false) {

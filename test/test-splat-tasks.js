@@ -83,8 +83,11 @@ const HOST='c301-001.ls6.tacc.utexas.edu';
         const denied=await call(service,'POST','/splat/task/new',Object.assign({},body,{grant:grant(body,'someone-else')}));
         assert.strictEqual(denied.status,403);
         // Training settings share OpenSplat's ceiling (30000 iterations) with WebODM and NodeSplat.
-        for(const num_iterations of [0,30001]) {
-            const bad=Object.assign({},body,{settings:{num_iterations,image_size:1920}});bad.grant=grant(bad);
+        for(const settings of [{num_iterations:0,image_size:1920},{num_iterations:30001,image_size:1920},{image_size:1920},
+            {num_iterations:10,image_size:1920,sh_degree:4},{num_iterations:10,image_size:1920,max_gaussians:50000},{num_iterations:10,image_size:1920,densify_until:50},
+            {num_iterations:10,image_size:1920,seed_points:5000},{num_iterations:10,image_size:1920,validate:2},{num_iterations:10,image_size:1920,validate:'1'},
+            {num_iterations:10,image_size:1920,unknown:1}]) {
+            const bad=Object.assign({},body,{settings});bad.grant=grant(bad);
             const rejected=await call(service,'POST','/splat/task/new',bad);
             assert.strictEqual(rejected.status,400);assert.strictEqual(rejected.body.error.code,'invalid_settings');
         }

@@ -69,7 +69,7 @@ User routes need `Authorization: Bearer <Tapis JWT>`, validated against the conf
 (`GET /v3/systems`). 401 means sign in again, 403 means not permitted/not the owner, 503 means
 Tapis could not be reached.
 
-- `POST /splat/task/new` — `{run_id, source_task_id, manifest_sha256, profile_id, settings, grant}`.
+- `POST /splat/task/new` — `{run_id, source_task_id, manifest_sha256, profile_id, settings, grant}`. `settings` carries integer training levers: `num_iterations` (1–30000) and `image_size` (0 or 16–4096) are required; `sh_degree` (1–3), `max_gaussians` (0 or 100000–20000000), `densify_until` (0 or 100–30000), `seed_points` (10000–2000000) and `validate` (0/1) are optional and defaulted by the worker. ClusterODX forwards the object unchanged; it is part of the grant and of the published manifest.
   202 with durable intent; identical replay is 200 with the same UUID; changed inputs 409;
   capacity 429. Starts require a backend-only HMAC-SHA256 grant (five-minute window).
 - `GET /splat/task/:uuid/info`, `POST /splat/task/:uuid/sync` (owner-authenticated Tapis
