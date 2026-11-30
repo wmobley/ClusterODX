@@ -165,7 +165,8 @@ const makeProvider = async (extra = {}) => {
                 now: () => clock,
                 nodes: { find: fn => list.find(fn), filter: fn => list.filter(fn), remove: n => { list.splice(list.indexOf(n), 1); } },
                 routetable: { findByNode: async () => ({}), removeByNode: async n => { routesRemoved.push(n.tapisJobId); } },
-                removeAndCleanupNode: async node => { await sweep.destroyNode(node); await sweepDeps.routetable.removeByNode(node); sweepDeps.nodes.remove(node); return true; }
+                // Mirrors netutils.removeAndCleanupNode: destroyNode only for auto-spawned (own job id) nodes.
+                removeAndCleanupNode: async node => { if (node.getTapisJobId()) await sweep.destroyNode(node); await sweepDeps.routetable.removeByNode(node); sweepDeps.nodes.remove(node); return true; }
             };
             const seedSweep = (jobName, uuid, fields = {}, tok = token) => {
                 sweep.registry.upsert(Object.assign({ jobName, tapisJobId: uuid, taskId: `task-${jobName}`, state: STATES.REGISTERED, owner: 'alice', ownerTenant: 'portals', queue: 'vm-small', submittedAt: clock }, fields));
@@ -223,6 +224,26 @@ const makeProvider = async (extra = {}) => {
             for (let i = 0; i < 3; i++) { dryClock += 31 * MIN; await dryIdle.vacuum(dryDeps); }
             assert.strictEqual(dryList.length, 1);
             assert.ok(messages.some(m => m.includes('vacuum would remove offline worker')));
+
+            // Legacy workers (role "worker" replicas): only nodeData.tapisJobUuid, no own job id.
+            // Two replicas share one job; both are removed once silent, with no cancel request.
+            const legacy = (port, { online = false } = {}) => Object.assign(fakeNode(null, { online, lastRefreshed: 0 }), {
+                tapisJobId: `legacy-${port}`,
+                nodeData: { tapisJobUuid: 'u-legacy-shared', registrationMode: 'legacy-worker', tapisJobOwner: 'bob', tapisJobOwnerTenant: 'portals' },
+                toString: () => `ls6:${port}`
+            });
+            const replicaA = legacy(60598), replicaB = legacy(60600), aliveSibling = legacy(60601, { online: true });
+            list.push(replicaA, replicaB, aliveSibling);
+            const legacyCancelsBefore = cancels.length;
+            await sweep.vacuum(sweepDeps);
+            clock += 30 * MIN; await sweep.vacuum(sweepDeps);
+            assert.ok(list.includes(replicaA) && list.includes(replicaB), 'legacy replicas wait for three ticks and maxUploadTime');
+            clock += 31 * MIN; await sweep.vacuum(sweepDeps);
+            assert.ok(!list.includes(replicaA) && !list.includes(replicaB), 'both offline replicas sharing a job are removed');
+            assert.ok(list.includes(aliveSibling), 'an online replica of the same job is kept');
+            assert.ok(routesRemoved.includes('legacy-60598') && routesRemoved.includes('legacy-60600'), 'legacy replica routes are dropped');
+            assert.strictEqual(cancels.length, legacyCancelsBefore, 'removing a legacy replica never cancels the shared job');
+            assert.ok(messages.some(m => m.includes('vacuum remove offline legacy worker') && m.includes('"user":"bob@portals"') && m.includes('u-legacy-shared')), 'legacy removal logged with owner and job');
         }
 
         // Dry run: logs intentions, touches nothing.

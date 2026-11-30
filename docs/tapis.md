@@ -455,6 +455,13 @@ mode the sweep logs `vacuum would remove offline worker` on every sweep past the
 deadline. This is what clears "Assigned to worker" rows for a worker whose Slurm
 job already hit its wall limit.
 
+The sweep also covers legacy workers (`role: "worker"` registrations, the extra
+replicas of a multi-node job). They carry only `nodeData.tapisJobUuid`, are not
+auto-spawned, and several share one job, so their offline time is tracked per
+node (`hostname:port`). Once past the same deadline each is removed with its
+routes (`[TAPIS] vacuum remove offline legacy worker`) and no cancel is sent:
+the job's lifecycle stays with its primary's registry record.
+
 Then, for each open record, while a token is in memory:
 
 - `submitted` and Tapis reports a pre-run status (PENDING … QUEUED, BLOCKED):
