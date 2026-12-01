@@ -48,7 +48,9 @@ function regularFile(root,runId,name,maximum) {
     const directory=path.join(absoluteRoot,runId);
     if(fs.lstatSync(directory).isSymbolicLink() || !fs.lstatSync(directory).isDirectory()) fail(409,'artifact_invalid','Training artifact is invalid.');
     const file=path.join(directory,name);
-    const stat=fs.lstatSync(file);
+    let stat;
+    // A file that is not there is an ordinary outcome (a worker that failed before publishing), never a 500.
+    try { stat=fs.lstatSync(file); } catch(error) { if(error.code==='ENOENT') fail(409,'artifact_missing','Training artifact is missing.'); throw error; }
     if(!stat.isFile() || stat.isSymbolicLink() || stat.size>maximum || fs.realpathSync(file)!==file) fail(409,'artifact_invalid','Training artifact is invalid.');
     return {file,stat};
 }
@@ -270,6 +272,25 @@ class SplatTasks {
             updatedAt:r.updated_at||null
         })).sort((a,b)=>String(b.updatedAt).localeCompare(String(a.updatedAt)));
     }
+    // The worker keeps its own record next to its console (worker-state.json). It is the only account of a
+    // failure ClusterODX never polled, e.g. when the owner was signed out for the whole run.
+    workerRecord(r) {
+        try {
+            const value=regularFile(this.profile.outputRoot,r.run_id,'worker-state.json',1024*1024);
+            const w=JSON.parse(fs.readFileSync(value.file,'utf8'));
+            return w && w.run_id===r.run_id && w.uuid===r.uuid && w.status && Number.isInteger(w.status.code) ? w : null;
+        } catch(_) { return null; }
+    }
+    // Tapis says FINISHED but no verified model exists: decide from the worker's record, never from a crash.
+    finishWithoutArtifacts(r,error,detail) {
+        const why=error instanceof SplatError?error.code:failureReason(error);
+        const worker=this.workerRecord(r);
+        if(worker && worker.status.code===50) { r.state='canceled'; r.phase='Canceled'; log('info',`task ${r.uuid}: job finished after the worker was stopped`); return; }
+        const reason=worker && worker.status.code===30?scrub(worker.error):'';
+        r.state='failed'; r.phase=reason?'GPU worker failed':'Finished without a verified model';
+        r.error={code:'training_failed',message:reason?`The GPU training worker failed: ${reason}`:`The GPU job finished but left no verified model (${why}). Inspect its console output.${detail?` Tapis: ${detail}`:''}`};
+        log('warn',`task ${r.uuid}: Tapis job ${r.tapis_job_uuid} FINISHED without verified artifacts (${why})${reason?`; worker: ${reason}`:''}`);
+    }
     async verifyArtifacts(r) {
         const manifest=regularFile(this.profile.outputRoot,r.run_id,'manifest.json',1024*1024);
         const ply=regularFile(this.profile.outputRoot,r.run_id,'model.ply',this.config.maxResultBytes);
@@ -340,7 +361,10 @@ class SplatTasks {
         }
         if(['FINISHED','FAILED','CANCELLED','CANCELED'].includes(state)) {
             if(r.cancel_pending || state==='CANCELLED' || state==='CANCELED') { r.state='canceled'; r.phase='Canceled'; }
-            else if(state==='FINISHED' && r.worker_terminal!=='failed') { await this.verifyArtifacts(r); r.state='ready'; r.phase='Training artifacts ready'; }
+            else if(state==='FINISHED' && r.worker_terminal!=='failed') {
+                try { await this.verifyArtifacts(r); r.state='ready'; r.phase='Training artifacts ready'; }
+                catch(error) { this.finishWithoutArtifacts(r,error,detail); }
+            }
             else {
                 // A job without a remote (SLURM) id was aborted by Tapis itself and has no console to inspect.
                 const ran=Boolean(job.remoteJobId);
@@ -374,7 +398,7 @@ class SplatTasks {
         line=Number(line);
         let text='';
         try { const value=regularFile(this.profile.outputRoot,r.run_id,'console.txt',this.config.maxLogBytes+4096); text=fs.readFileSync(value.file,'utf8'); }
-        catch(error) { if(error.code!=='ENOENT') throw error; }
+        catch(error) { if(error.code!=='ENOENT' && error.code!=='artifact_missing') throw error; }
         const all=text.split('\n'); if(all[all.length-1]==='') all.pop();
         const lines=[]; let bytes=0;
         for(const value of all.slice(line,line+this.config.maxPageLines)) { const size=Buffer.byteLength(value)+1; if(bytes+size>this.config.maxPageBytes) break; lines.push(value); bytes+=size; }

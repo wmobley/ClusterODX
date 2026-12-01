@@ -202,6 +202,38 @@ const HOST='c301-001.ls6.tacc.utexas.edu';
         assert.strictEqual(failed.state,'failed');assert.strictEqual(failed.error.code,'training_failed');
         assert.strictEqual(stops,0);
 
+        // A worker that failed while nobody polled it (owner signed out for hours): the job is FINISHED, the
+        // worker is gone and no model exists. The worker's own record explains the failure; never a 500.
+        jobStatus='RUNNING';workerInfo=null;
+        const fourth=newRun();
+        const created4=await call(service,'POST','/splat/task/new',fourth);
+        assert.strictEqual(created4.status,202);const id4=created4.body.uuid;
+        assert.strictEqual((await reg(service,id4)).status,200);
+        fs.mkdirSync(path.join(outputRoot,fourth.run_id),{recursive:true});
+        fs.writeFileSync(path.join(outputRoot,fourth.run_id,'worker-state.json'),JSON.stringify({uuid:id4,run_id:fourth.run_id,status:{code:30},phase:'failed',error:'WebODM preparation failed: Truncated PLY file'}));
+        jobStatus='FINISHED';
+        let unpolled=await call(service,'POST',`/splat/task/${id4}/sync`,{});
+        assert.strictEqual(unpolled.status,200);assert.strictEqual(unpolled.body.state,'failed');
+        assert.strictEqual(unpolled.body.error.code,'training_failed');
+        assert(unpolled.body.error.message.includes('Truncated PLY file'),unpolled.body.error.message);
+        // Nothing at all on disk: still a reported failure, not a crash
+        jobStatus='RUNNING';
+        const fifth=newRun();
+        const created5=await call(service,'POST','/splat/task/new',fifth);
+        const id5=created5.body.uuid;
+        jobStatus='FINISHED';
+        unpolled=await call(service,'POST',`/splat/task/${id5}/sync`,{});
+        assert.strictEqual(unpolled.status,200);assert.strictEqual(unpolled.body.state,'failed');
+        assert(unpolled.body.error.message.includes('no verified model'),unpolled.body.error.message);
+        // A worker record saying it was stopped makes the job canceled rather than failed
+        jobStatus='RUNNING';
+        const sixth=newRun();
+        const id6=(await call(service,'POST','/splat/task/new',sixth)).body.uuid;
+        fs.mkdirSync(path.join(outputRoot,sixth.run_id),{recursive:true});
+        fs.writeFileSync(path.join(outputRoot,sixth.run_id,'worker-state.json'),JSON.stringify({uuid:id6,run_id:sixth.run_id,status:{code:50},phase:'canceled'}));
+        jobStatus='FINISHED';
+        assert.strictEqual((await call(service,'POST',`/splat/task/${id6}/sync`,{})).body.state,'canceled');
+
         // A job Tapis holds (BLOCKED, e.g. quota) is reported as such instead of "Waiting for GPU worker",
         // and a job Tapis aborts before SLURM ever ran it carries Tapis's reason, not a worker message.
         jobStatus='BLOCKED';workerInfo=null;
