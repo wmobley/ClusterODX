@@ -35,7 +35,9 @@ ClusterODX base URL only (for example `https://clusterodm.tacc.utexas.edu`). The
 |---|---|
 | `enabled` | `false` |
 | `instanceId` | `""` — the grant audience; required when enabled |
-| `profileId` | `nodesplat-v1` |
+| `profileId` | `nodesplat-v1` — the id of the base `profile`, the default node size |
+| `profileLabel` | `Standard GPU node` — how WebODM names the base profile |
+| `nodeProfiles` | `{}` — extra node sizes users may choose; see below |
 | `storeDir` | `data/splat-tasks` (0700; records 0600; one process lock, single replica only) |
 | `maxConcurrentRuns` | `1` |
 | `maxLogBytes` / `maxPageLines` / `maxPageBytes` | 50 MiB / 500 / 256 KiB |
@@ -43,8 +45,32 @@ ClusterODX base URL only (for example `https://clusterodm.tacc.utexas.edu`). The
 | `grantKeys` | `{}` — `{ "<issuer>": { "<key_id>": "<secret>" } }` |
 | `profile` | required: `baseUrl` (https), `tenantId`, `appId`, `appVersion`, `executionSystemId`, `archiveSystemId`, `queue`, `allocation`, `coresPerNode`, `memoryMB`, `maxMinutes`, `callbackUrl`, `workerBindHost`, `workerPort`. Optional `image` (a `docker://` reference for the all-in-one runtime image; pin `@sha256:` for a fixed runtime), `sifCacheDir` (absolute directory where the pulled image is cached; pre-warm it before the first job) and `runMode` (`container`, the default, or `host`). Optional `nodeBin` (absolute path to a Node.js >= 22 binary on the shared filesystem; passed to the job as `NODESPLAT_NODE_BIN` when the compute node has none on `PATH`). Optional shared-storage overrides: `inputRoot`, `outputRoot` (this host's view) and `workerInputRoot`, `workerOutputRoot` (the LS6 view) |
 
-Startup fails if `maxMinutes * 60 + 600 > workerLeaseSeconds`. There are no production
-defaults for any profile value. Secrets belong in deployment configuration only.
+Startup fails if `maxMinutes * 60 + 600 > workerLeaseSeconds`, for the base profile and for
+every node profile. There are no production defaults for any profile value. Secrets belong in
+deployment configuration only.
+
+### Node sizes (`nodeProfiles`)
+
+Each entry adds a node size a user can pick in WebODM's Train dialog. It may set only `label`
+(required, at most 80 characters), `queue`, `coresPerNode`, `memoryMB` and `maxMinutes`; anything
+it leaves out, and every other setting (app, allocation, roots, image), comes from `profile`.
+Ids are lowercase letters, digits and dashes and cannot reuse `profileId`.
+
+```json
+"nodeProfiles": {
+  "nodesplat-a100-node": {"label": "Full A100 node (256 GB RAM)", "queue": "gpu-a100", "coresPerNode": 128, "memoryMB": 245760}
+}
+```
+
+The queue must also be in the NodeSplat app's `queueFilter`. A run's record keeps a copy of the
+queue, cores, memory and wall time it was submitted with, so editing or removing a profile
+never changes a job already in flight. `maxConcurrentRuns` counts runs on every profile together.
+OpenSplat trains on one GPU, so a larger A100 node adds host RAM and CPU (image loading,
+seed-point sampling), not training speed.
+
+The signed grant names the profile (`payload.profile_id`) and must match the request's
+`profile_id`, so a signed run cannot be moved to a larger node. A grant without `profile_id`
+(WebODM builds before node sizes) authorizes only the base profile.
 
 ### Shared storage (no paths to configure)
 
@@ -69,6 +95,9 @@ User routes need `Authorization: Bearer <Tapis JWT>`, validated against the conf
 (`GET /v3/systems`). 401 means sign in again, 403 means not permitted/not the owner, 503 means
 Tapis could not be reached.
 
+- `GET /splat/profiles` — the node sizes a user may choose:
+  `{profiles: [{id, label, queue, cores_per_node, memory_mb, max_minutes, default}]}`, the base
+  profile first. Unknown `profile_id` in `POST /splat/task/new` is 400 `invalid_profile`.
 - `POST /splat/task/new` — `{run_id, source_task_id, manifest_sha256, profile_id, settings, grant}`. `settings` carries integer training levers: `num_iterations` (1–30000) and `image_size` (0 or 16–4096) are required; `sh_degree` (1–3), `max_gaussians` (0 or 100000–20000000), `densify_until` (0 or 100–30000), `seed_points` (10000–2000000) and `validate` (0/1) are optional and defaulted by the worker. ClusterODX forwards the object unchanged; it is part of the grant and of the published manifest.
   202 with durable intent; identical replay is 200 with the same UUID; changed inputs 409;
   capacity 429. Starts require a backend-only HMAC-SHA256 grant (five-minute window).
@@ -116,6 +145,12 @@ stays `queued` with phase `Held by Tapis: job quota exceeded` (or `Held by Tapis
 a job Tapis aborts before it ran fails with `Tapis aborted the GPU job before it ran. Tapis: ...`
 instead of pointing at a worker console that never existed. Note that an app's `maxJobsPerUser`
 counts all of the user's active jobs on the execution system, not only this app's.
+
+A run that fails without a model and whose console ends (last 64 KiB) with an out-of-memory
+error fails with code `out_of_memory` instead of `training_failed`. The message says whether GPU
+memory (`CUDA out of memory`) or host RAM (OpenCV `Insufficient memory`, `std::bad_alloc`, an OOM
+kill) ran out, names the node, and suggests a smaller maximum image size, plus a larger node size
+when more than one is configured.
 
 ## Troubleshooting
 

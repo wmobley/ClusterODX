@@ -13,8 +13,37 @@ const defaults = {
     enabled:false, profileId:'nodesplat-v1', instanceId:'', storeDir:'data/splat-tasks',
     maxConcurrentRuns:1, maxLogBytes:52428800, maxPageLines:500, maxPageBytes:262144,
     maxResultBytes:8*1024*1024*1024, grantMaxAgeSeconds:300, workerLeaseSeconds:86400, retentionDays:7,
-    grantKeys:{}, profile:{}
+    grantKeys:{}, profile:{}, profileLabel:'Standard GPU node', nodeProfiles:{}
 };
+// A node profile changes only where and how big the Tapis job is; everything else comes from `profile`.
+const NODE_KEYS = ['label','queue','coresPerNode','memoryMB','maxMinutes'];
+const PROFILE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+// The base profile (config.profileId) plus every config.nodeProfiles entry, each checked once at startup.
+function buildNodeProfiles(config, profile) {
+    const node = (id, label, values) => {
+        const p = {id, label, queue:values.queue, coresPerNode:values.coresPerNode, memoryMB:values.memoryMB, maxMinutes:values.maxMinutes};
+        if(typeof label!=='string' || !label.trim() || label.length>80) throw new Error(`Invalid NodeSplat profile ${id}: label`);
+        if(typeof p.queue!=='string' || !/^[A-Za-z0-9._-]{1,64}$/.test(p.queue)) throw new Error(`Invalid NodeSplat profile ${id}: queue`);
+        for(const key of ['coresPerNode','memoryMB','maxMinutes']) if(!Number.isInteger(p[key]) || p[key]<1) throw new Error(`Invalid NodeSplat profile ${id}: ${key} must be a positive integer`);
+        // The Tapis wall limit must end inside the worker lease, or a worker could outlive its credentials.
+        if(p.maxMinutes*60+600>config.workerLeaseSeconds) throw new Error(`Invalid NodeSplat profile ${id}: maxMinutes exceeds the worker lease`);
+        return Object.freeze(p);
+    };
+    const profiles = new Map([[config.profileId, node(config.profileId, config.profileLabel, profile)]]);
+    const extra = config.nodeProfiles || {};
+    if(typeof extra!=='object' || Array.isArray(extra)) throw new Error('Invalid NodeSplat nodeProfiles: expected an object');
+    for(const [id, values] of Object.entries(extra)) {
+        if(!PROFILE_ID.test(id) || profiles.has(id)) throw new Error(`Invalid NodeSplat profile id ${id}`);
+        if(!values || typeof values!=='object' || Object.keys(values).some(key=>!NODE_KEYS.includes(key))) throw new Error(`Invalid NodeSplat profile ${id}: only ${NODE_KEYS.join(', ')} may be set`);
+        profiles.set(id, node(id, values.label, Object.assign({}, profile, values)));
+    }
+    return profiles;
+}
+// Failures that mean the worker ran out of memory. Matched only on a run that already failed without a model.
+const OUT_OF_MEMORY = [
+    {pattern:/CUDA out of memory|CUDA error: out of memory|cudaErrorMemoryAllocation/i, where:'GPU memory'},
+    {pattern:/Insufficient memory|OutOfMemoryError|std::bad_alloc|oom[-_ ]kill|OUT_OF_MEMORY|Out of memory: Killed process/, where:'host memory (RAM)'}
+];
 // Operator-facing log lines. Never pass tokens, secrets or request bodies here.
 const log = (level, message) => { try { require('./logger')[level]('[NODESPLAT] ' + message); } catch (_) { /* logging must never break a request */ } };
 // Short, single-line, token-free text for logs and user-facing phases.
@@ -88,7 +117,8 @@ class SplatTasks {
         if(this.config.enabled) {
             this.profile=Object.assign({},this.profile,resolveRoots(this.profile,dependencies.sharedPathMappings));
             const required=['baseUrl','tenantId','appId','appVersion','executionSystemId','archiveSystemId','queue','allocation','coresPerNode','memoryMB','maxMinutes','inputRoot','outputRoot','callbackUrl','workerBindHost','workerPort'];
-            if(!this.config.instanceId || required.some(key=>!this.profile[key]) || this.profile.maxMinutes*60+600>this.config.workerLeaseSeconds) throw new Error('Incomplete NodeSplat fixed profile');
+            if(!this.config.instanceId || required.some(key=>!this.profile[key])) throw new Error('Incomplete NodeSplat fixed profile');
+            this.nodeProfiles=buildNodeProfiles(this.config,this.profile);
             if(this.profile.nodeBin!==undefined && !/^\/[^\s\0]+$/.test(String(this.profile.nodeBin))) throw new Error('Invalid NodeSplat nodeBin: use an absolute path without spaces');
             const pr=this.profile;
             if(pr.image!==undefined && !/^docker:\/\/[A-Za-z0-9._\/@:+-]{1,255}$/.test(String(pr.image))) throw new Error('Invalid NodeSplat image: use a docker:// reference');
@@ -126,6 +156,34 @@ class SplatTasks {
         return {uuid:r.uuid,run_id:r.run_id,state:r.state,phase:r.phase,worker_status:r.worker_status||null,progress:r.progress||null,cancel_pending:!!r.cancel_pending,tapis_job_uuid:r.tapis_job_uuid||null,tapis_status:r.tapis_status||null,error:r.error||null,updated_at:r.updated_at};
     }
     save(r) { return this.store.save(r); }
+    // Node sizes a user may choose, for WebODM's Train dialog. No secrets: the shared profile stays private.
+    profileList() {
+        return [...this.nodeProfiles.values()].map(p=>({id:p.id,label:p.label,queue:p.queue,cores_per_node:p.coresPerNode,memory_mb:p.memoryMB,max_minutes:p.maxMinutes,default:p.id===this.config.profileId}));
+    }
+    // The node a record was submitted with. Records keep a snapshot, so a later config edit never changes a
+    // job already in flight; older records without one fall back to their configured profile.
+    nodeFor(r) {
+        if(r.node) return r.node;
+        const p=this.nodeProfiles.get(r.profile_id);
+        if(!p) fail(409,'invalid_profile',`Training profile ${r.profile_id} is no longer configured.`);
+        return p;
+    }
+    // Why a failed run's worker died, when its console shows it ran out of memory; null otherwise.
+    memoryFailure(r) {
+        let text='';
+        try {
+            const {file,stat}=regularFile(this.profile.outputRoot,r.run_id,'console.txt',this.config.maxLogBytes+4096);
+            const length=Math.min(stat.size,65536);
+            const buffer=Buffer.alloc(length);
+            const fd=fs.openSync(file,'r');
+            try { fs.readSync(fd,buffer,0,length,stat.size-length); } finally { fs.closeSync(fd); }
+            text=buffer.toString('utf8');
+        } catch(_) { return null; }
+        const match=OUT_OF_MEMORY.find(m=>m.pattern.test(text));
+        if(!match) return null;
+        const node=this.nodeProfiles.get(r.profile_id);
+        return {code:'out_of_memory',message:`The GPU training worker ran out of ${match.where}${node?` on the ${node.label}`:''}. Try a smaller maximum image size${this.nodeProfiles.size>1?' or a larger node size':''}.`};
+    }
     async serialize(id,operation) {
         const previous=this.operations.get(id)||Promise.resolve();
         const current=previous.catch(()=>{}).then(operation);
@@ -134,6 +192,7 @@ class SplatTasks {
     }
     buildJob(r,api) {
         const p=this.profile;
+        const n=this.nodeFor(r);
         const env={NODESPLAT_ENABLED:'YES',NODESPLAT_LEASE_DEADLINE:String(Math.floor(r.lease_expires_at/1000)),NODESPLAT_RUN_ID:r.run_id,NODESPLAT_CLUSTER_TASK_ID:r.uuid,NODESPLAT_PROFILE_ID:r.profile_id,NODESPLAT_INPUT_ROOT:p.workerInputRoot||p.inputRoot,NODESPLAT_OUTPUT_ROOT:p.workerOutputRoot||p.outputRoot,NODESPLAT_CALLBACK_URL:p.callbackUrl,NODESPLAT_API_CAPABILITY:api,NODESPLAT_BIND_HOST:p.workerBindHost,NODESPLAT_PORT:String(p.workerPort),NODESPLAT_APP_ID:p.appId,NODESPLAT_APP_VERSION:p.appVersion};
         // Optional absolute path to a Node.js >= 22 binary on the shared filesystem (LS6 has none on PATH).
         if(p.nodeBin) env.NODESPLAT_NODE_BIN=p.nodeBin;
@@ -141,10 +200,10 @@ class SplatTasks {
         if(p.image) env.NODESPLAT_IMAGE=p.image;
         if(p.sifCacheDir) env.NODESPLAT_SIF_CACHE_DIR=p.sifCacheDir;
         if(p.runMode) env.NODESPLAT_RUN_MODE=p.runMode;
-        return {name:r.job_name,appId:p.appId,appVersion:p.appVersion,execSystemId:p.executionSystemId,execSystemLogicalQueue:p.queue,archiveSystemId:p.archiveSystemId,nodeCount:1,coresPerNode:p.coresPerNode,memoryMB:p.memoryMB,maxMinutes:p.maxMinutes,archiveOnAppError:true,parameterSet:{appArgs:p.appArgs||[],envVariables:Object.keys(env).map(key=>({key,value:env[key]})),schedulerOptions:[{name:'TACC Allocation',arg:`-A ${p.allocation}`}]}};
+        return {name:r.job_name,appId:p.appId,appVersion:p.appVersion,execSystemId:p.executionSystemId,execSystemLogicalQueue:n.queue,archiveSystemId:p.archiveSystemId,nodeCount:1,coresPerNode:n.coresPerNode,memoryMB:n.memoryMB,maxMinutes:n.maxMinutes,archiveOnAppError:true,parameterSet:{appArgs:p.appArgs||[],envVariables:Object.keys(env).map(key=>({key,value:env[key]})),schedulerOptions:[{name:'TACC Allocation',arg:`-A ${p.allocation}`}]}};
     }
     async create(body,owner,token) {
-        const requestHash=validateRequest(body,this.config);
+        const requestHash=validateRequest(body,this.config,id=>this.nodeProfiles.has(id));
         const existing=this.store.all().find(r=>r.run_id===body.run_id);
         if(existing) {
             this.owned(existing.uuid,owner);
@@ -161,7 +220,8 @@ class SplatTasks {
         if(this.store.all().some(r=>r.run_id===body.run_id)) return this.create(body,owner,token);
         if(this.store.all().filter(r=>!TERMINAL.has(r.state)).length>=this.config.maxConcurrentRuns) fail(429,'capacity','The GPU training profile is busy.');
         const api=random();
-        const r={version:1,uuid:uuid(),owner,run_id:body.run_id,source_task_id:body.source_task_id,manifest_sha256:body.manifest_sha256,profile_id:body.profile_id,settings:body.settings,request_hash:requestHash,grant_hash:grantHash,state:'submitting',phase:'Submitting GPU worker',tapis_job_uuid:null,cancel_pending:false,api_hash:hash(api),lease_expires_at:Date.now()+this.config.workerLeaseSeconds*1000};
+        const {id:_id,label:_label,...node}=this.nodeProfiles.get(body.profile_id);
+        const r={version:1,uuid:uuid(),owner,run_id:body.run_id,source_task_id:body.source_task_id,manifest_sha256:body.manifest_sha256,profile_id:body.profile_id,node,settings:body.settings,request_hash:requestHash,grant_hash:grantHash,state:'submitting',phase:'Submitting GPU worker',tapis_job_uuid:null,cancel_pending:false,api_hash:hash(api),lease_expires_at:Date.now()+this.config.workerLeaseSeconds*1000};
         r.job_name=`nodesplat-${r.uuid}`;
         this.save(r);
         try {
@@ -286,6 +346,8 @@ class SplatTasks {
         const why=error instanceof SplatError?error.code:failureReason(error);
         const worker=this.workerRecord(r);
         if(worker && worker.status.code===50) { r.state='canceled'; r.phase='Canceled'; log('info',`task ${r.uuid}: job finished after the worker was stopped`); return; }
+        const memory=this.memoryFailure(r);
+        if(memory) { r.state='failed'; r.phase='Ran out of memory'; r.error=memory; log('warn',`task ${r.uuid}: Tapis job ${r.tapis_job_uuid} FINISHED; worker ran out of memory (${r.profile_id})`); return; }
         const reason=worker && worker.status.code===30?scrub(worker.error):'';
         r.state='failed'; r.phase=reason?'GPU worker failed':'Finished without a verified model';
         r.error={code:'training_failed',message:reason?`The GPU training worker failed: ${reason}`:`The GPU job finished but left no verified model (${why}). Inspect its console output.${detail?` Tapis: ${detail}`:''}`};
@@ -368,8 +430,9 @@ class SplatTasks {
             else {
                 // A job without a remote (SLURM) id was aborted by Tapis itself and has no console to inspect.
                 const ran=Boolean(job.remoteJobId);
-                r.state='failed'; r.phase=ran?'GPU worker failed':'Aborted by Tapis before it ran';
-                r.error={code:'training_failed',message:`${ran?'The GPU training worker failed. Inspect its console output.':'Tapis aborted the GPU job before it ran.'}${detail?` Tapis: ${detail}`:''}`};
+                const memory=ran?this.memoryFailure(r):null;
+                r.state='failed'; r.phase=memory?'Ran out of memory':ran?'GPU worker failed':'Aborted by Tapis before it ran';
+                r.error=memory || {code:'training_failed',message:`${ran?'The GPU training worker failed. Inspect its console output.':'Tapis aborted the GPU job before it ran.'}${detail?` Tapis: ${detail}`:''}`};
             }
             r.cancel_pending=false; r.revoked=true; this.sessions.delete(r.uuid); this.unreachable.delete(r.uuid);
         } else if(r.cancel_pending) { await this.stop(r,token); }
@@ -412,6 +475,7 @@ class SplatTasks {
             const match=/^Bearer ([^\s]+)$/.exec(req.headers.authorization||'');
             const token=match&&match[1];
             const owner=await this.owner(token);
+            if(req.method==='GET' && url.pathname==='/splat/profiles') { reply(res,200,{profiles:this.profileList()}); return true; }
             if(req.method==='POST' && url.pathname==='/splat/task/new') {
                 const result=await this.create(await readBody(req),owner,token);
                 reply(res,result.status,this.view(result.record)); return true;

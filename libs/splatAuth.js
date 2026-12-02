@@ -30,9 +30,10 @@ const canonical = value => {
 };
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
-function validateRequest(body, config) {
+// knownProfile(id) says whether a node profile is configured; the default accepts only the base profile.
+function validateRequest(body, config, knownProfile = id => id === config.profileId) {
     if (!body || !UUID.test(body.run_id) || !UUID.test(body.source_task_id) || !/^[a-f0-9]{64}$/.test(body.manifest_sha256 || '')) fail(400, 'invalid_input', 'Invalid training input identifiers.');
-    if (body.profile_id !== config.profileId) fail(400, 'invalid_profile', 'Unsupported training profile.');
+    if (typeof body.profile_id !== 'string' || !knownProfile(body.profile_id)) fail(400, 'invalid_profile', 'Unsupported training profile.');
     const s = body.settings;
     if (!validSettings(s)) fail(400, 'invalid_settings', 'Invalid training settings.');
     const allowed = ['run_id', 'source_task_id', 'manifest_sha256', 'profile_id', 'settings', 'grant'];
@@ -46,7 +47,11 @@ function verifyGrant(grant, body, owner, config, replay = false) {
     const secret = issuerKeys && issuerKeys[grant.key_id];
     if (typeof secret !== 'string' || Buffer.byteLength(secret) < 32) fail(403, 'invalid_grant', 'Training authorization is invalid.');
     const signature = crypto.createHmac('sha256', secret).update(canonical({version:1,key_id:grant.key_id,payload:p})).digest('base64url');
-    if (!same(signature, grant.signature) || p.audience !== config.instanceId || p.run_id !== body.run_id || p.source_task_id !== body.source_task_id || p.manifest_sha256 !== body.manifest_sha256 || !p.owner || p.owner.username !== owner.username || p.owner.tenant !== owner.tenant || canonical(p.settings) !== canonical(body.settings)) fail(403, 'invalid_grant', 'Training authorization does not match this request.');
+    // The grant pins the node size, so a signed request cannot be moved to a larger (costlier) profile.
+    // Grants from WebODM builds that predate node profiles carry no profile_id; they authorize only the
+    // base profile. Remove that allowance once every WebODM sends profile_id (expected after 2027-01).
+    const grantProfile = p.profile_id === undefined ? config.profileId : p.profile_id;
+    if (!same(signature, grant.signature) || grantProfile !== body.profile_id || p.audience !== config.instanceId || p.run_id !== body.run_id || p.source_task_id !== body.source_task_id || p.manifest_sha256 !== body.manifest_sha256 || !p.owner || p.owner.username !== owner.username || p.owner.tenant !== owner.tenant || canonical(p.settings) !== canonical(body.settings)) fail(403, 'invalid_grant', 'Training authorization does not match this request.');
     const now = Math.floor(Date.now()/1000);
     if (!Number.isInteger(p.issued_at) || !Number.isInteger(p.expires_at) || p.expires_at - p.issued_at > config.grantMaxAgeSeconds || p.expires_at <= p.issued_at || (!replay && (p.expires_at < now || p.issued_at > now + 30))) fail(403, 'expired_grant', 'Training authorization has expired.');
     return hash(canonical(grant));
