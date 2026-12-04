@@ -258,6 +258,105 @@ no recorded owner serves nobody). When the user has no usable worker ClusterODX 
 Tapis job for them, as it does for an empty pool. Shared-submodel splits stay inside their
 parent's job. Other providers keep the previous any-node behaviour.
 
+## Task route access (`cloud-provider: tapis`)
+
+Start with `--cloud-provider tapis` (or `"cloud-provider": "tapis"` in the configuration
+file) to make task routes follow the Tapis identity of the request.
+
+**Request tokens.** A `?token=` value is checked locally first: it must be a Tapis JWT with
+a username and tenant claim, belong to the configured tenant, be an access token
+(`tapis/token_type` is `access`), and not have expired. Only then is it sent to Tapis with
+`GET /v3/systems`, the call the Tapis ASR provider also uses to validate a token. Tapis
+accepting it gives a verified identity (username and tenant). Verified identities are cached
+by the SHA-256 of the token for at most 300 seconds, and never longer than the token lives;
+the token itself is not kept. A token that Tapis refuses with 401 or 403 is remembered as
+refused for 60 seconds and answered without another Tapis call. Other 4xx answers, except 408
+and 429, are answered `token_invalid` without being remembered. A timeout, no answer, 408,
+429, a 5xx answer, or a 21st concurrent Tapis check (at most 20 run at once) is answered
+`503 {"error":"auth_unavailable"}`. The tenant comes from `tapis.authz.tenantId`, else
+`tapis.tenantId`, else `portals`. `tapis.authz.cacheSeconds` (default and maximum `300`)
+shortens the cache. Both keys are in the private Tapis ASR configuration file.
+`GET /cache/clear` with a token forgets its cached identity and any refusal.
+
+**Task owner.** A task belongs to the user (username, compared case-insensitively, and tenant)
+whose token Tapis accepted when the task was submitted. The job registry
+(`data/tapis-jobs.json`) stores the owner before the submit request with `ownerVerified`
+set to `false`, and sets it to `true` (with `ownerUsername` and `ownerTenant`) only after
+Tapis accepts the job. Until a task has a registry record, the verified user who created it
+owns it through an in-memory record kept for 48 hours; at most 1000 such records are held,
+and when that table is full new task creation is answered `503 {"error":"busy"}`. Registry
+records from before `ownerVerified` existed count only in a post-submit state (`submitted`,
+`registered`, `cancelRequested`, `cancelFailed`, `unreachable`, `done`) and when they name an
+owner and tenant; other records belong to nobody, so only the service credential reaches them.
+Ownership is decided by identity. Token values are not compared, so a new token for the same
+user is accepted.
+
+**Task routes.** Every route that names a task requires the owner or, where noted, the
+service credential:
+
+| Route | Credential |
+|---|---|
+| `GET /task/<uuid>/info`, `output`, `download/*`, `resume`, `tapis`, and other `/task/<uuid>/*` reads | owner or service credential |
+| `POST /task/cancel`, `/task/remove`, `/task/restart` | owner or service credential |
+| `POST /task/resume` | owner |
+| `POST /task/new/init`, `POST /task/new` | any verified user (the task is recorded as theirs) |
+| `POST /task/new/upload/<uuid>`, `POST /task/new/commit/<uuid>` | the owner of `<uuid>` |
+| `GET /task/list` | any verified user; lists the tasks that user owns |
+| `GET /cache/clear`, `GET /` | any verified user |
+| `GET /info`, `GET /options` | anonymous (a valid token adds the user's limits) |
+| `POST /commit` | with the Tapis ASR provider, answered `404 {"error":"Not found"}` |
+
+A request without a token is answered `401 {"error":"auth_required"}`; a refused token
+`401 {"error":"token_invalid"}`; an expired one `401 {"error":"token_expired"}`. A verified
+user who does not own the task gets `404 {"error":"not_found"}`, the same answer as for an
+unknown task. `GET /info` and `GET /options` never return these errors: an invalid token is
+treated as anonymous.
+
+With a valid service credential, a task uuid that no record names reaches the legacy
+handlers, which answer with HTTP 200 and an `error` field: `GET /task/<uuid>/<action>` (for
+example `info`) gives `{"error":"Invalid route for taskId <uuid>:<action>, no task table entry."}`,
+and `POST /task/cancel`, `/task/remove` or `/task/restart` gives
+`{"error":"Invalid route for taskId <uuid>, no nodes in routing table."}`.
+
+**Service credential.** Trusted server-side callers (the WebODM service that polls and imports
+results while the owner is signed out) send `X-ODX-Service: <value>` instead of a user token on
+the routes marked above. The accepted values are the array `service-secrets` in the private
+ClusterODX configuration file. At most two values are used, so a new value can be added before
+the old one is removed; further entries and empty strings are ignored. `config-default.json`
+ships it empty, and no value belongs in the repository, a URL, or a log. Values are compared in
+constant time. The header is read and removed at the start of request handling, before any
+other check, so it is never forwarded to a worker. A wrong or missing value is ignored and the
+request is authenticated as a user token. The header is never accepted for task creation,
+upload, `POST /task/resume`, `GET /task/list`, `GET /cache/clear` or `POST /commit`.
+
+A cancel sent with the header uses the request's `?token=` for that one Tapis call only when
+Tapis accepts it for the task's owner; that token is never stored. Otherwise the cancel uses
+the owner token held in memory for the task. Requests made with the service credential never
+store a token.
+
+**Cancel confirmation.** For a task whose Tapis job has not yet started on a worker,
+`POST /task/cancel` and `POST /task/remove` answer `{"success":true}` once Tapis has accepted
+the cancel request, or when there was nothing to cancel. When the cancel is not accepted, for
+example because no usable token is held, the answer is
+`{"success":false,"error":"cancel_not_confirmed"}`, and the task is kept so the caller can try
+again. A task that already runs on a worker is cancelled through that worker.
+
+**Newer owner tokens.** When a request from the owner passes the checks above and its token
+lasts longer than the one held for a pending or active job, the new token replaces it. This
+applies only to the same user and runs under a per-task lock, so later cancels can use it.
+
+**Webhooks.** With the Tapis ASR provider, a `webhook` field sent with a new task is dropped
+and is not passed to workers.
+
+**Other providers.** With `cloud-provider: local` (the default), a `?token=` is compared with
+the `token` configuration value; when that value is empty no token is required. The identity
+checks above do not apply. ClusterODX logs a warning at start when the Tapis ASR provider is
+active but the cloud provider is not `tapis`, and another warning when the cloud provider is
+`tapis` but `service-secrets` is empty or missing.
+
+Access-log lines write `REDACTED` as the value of any query parameter whose name contains
+`token` (case-insensitive, with names decoded first), such as `token` or `access_token`.
+
 ## Admin task visibility
 
 Authenticated administrators can use `GET /r/task/list` on the admin web service
