@@ -22,6 +22,8 @@ const jwt = (username, nonce) => {
     return `header.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.signature`;
 };
 const listen = server => new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+const timeoutError = () => { const e = new Error('timeout of 1ms exceeded'); e.code = 'ECONNABORTED'; return e; };
+const httpError = status => { const e = new Error(`status ${status}`); e.response = { status, data: {} }; return e; };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 const call = (port, method, route, body = null) => new Promise((resolve, reject) => {
@@ -60,7 +62,7 @@ const call = (port, method, route, body = null) => new Promise((resolve, reject)
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clusterodx-lifecycle-'));
     const provider = new TapisProvider({
         tapis: { baseUrl: `http://127.0.0.1:${tapis.address().port}`, tenantId: 'portals', registryPath: path.join(dir, 'jobs.json'),
-            vacuumIntervalSeconds: 0, cancelWaitSeconds: 0.15, cancelReissueSeconds: 60 },
+            vacuumIntervalSeconds: 0, cancelWaitSeconds: 0.15, cancelReissueSeconds: 60, submitReconcileSeconds: 0.2, reconcilePollMs: 20 },
         app: { appId: 'nodeodx-ls6', appVersion: '1.0.18' },
         system: { executionSystemId: 'ls6', archiveSystemId: 'ls6' },
         imageSizeMapping: [{ maxImages: 100, nodeCount: 1, logicalQueue: 'normal' }]
@@ -102,6 +104,37 @@ const call = (port, method, route, body = null) => new Promise((resolve, reject)
     const servers = await loaded.exports.initialize({ validate: async token => ({ valid: token === 'owner', limits: {} }) });
     await listen(servers[0].server);
     const port = servers[0].server.address().port;
+
+    // The real taskNew, so a failed submission leaves the entry exactly as the service writes it.
+    const taskNewFile = require.resolve('../libs/taskNew');
+    const realTaskNew = new Module(taskNewFile, module);
+    const taskNewRequire = Module.createRequire(taskNewFile);
+    realTaskNew.filename = taskNewFile;
+    realTaskNew.paths = module.paths;
+    realTaskNew.require = name => ({
+        'node-libcurl': { Curl: class {} },
+        '../config': { ...config, splitmerge: false },
+        './nodes': { findBestAvailableNode: async () => null, referenceNode: () => ({}), updateInfo: async () => {}, filter: () => [] },
+        './asrProvider': { get: () => provider, isAllowedToCreateNewNodes: () => true, canHandle: () => true, cleanup() {} },
+        './utils': mocks['./utils'],
+        './logger': mocks['./logger'],
+        './tasktable': tasktableMock,
+        './routetable': { add: async () => {} }
+    }[name] || taskNewRequire(name));
+    realTaskNew._compile(fs.readFileSync(taskNewFile, 'utf8'), taskNewFile);
+    const startRealTask = taskId => realTaskNew.exports.process({ headers: {} }, { writeHead() {}, setHeader() {}, end() {} },
+        { approveNewTask: async () => ({ approved: true }) }, taskId,
+        { options: [], taskName: 'real', fileNames: ['a.jpg'], imagesCount: 1, dateCreated: null }, alice, {}, async () => []);
+    const waitFor = async (condition, what) => {
+        for (let i = 0; i < 100 && !(await condition()); i++) await sleep(20);
+        assert.ok(await condition(), what);
+    };
+    // Every submit gets no answer, as with a timeout.
+    const realCreateApiClient = provider.createApiClient.bind(provider);
+    provider.createApiClient = token => {
+        const client = realCreateApiClient(token);
+        return { get: (...args) => client.get(...args), post: (url, ...args) => url === '/v3/jobs/submit' ? Promise.reject(timeoutError()) : client.post(url, ...args) };
+    };
 
     let counter = 0;
     // A task waiting for its worker: one Tapis job, a pending entry, a registry record, a task table entry.
@@ -212,45 +245,50 @@ const call = (port, method, route, body = null) => new Promise((resolve, reject)
         assert.strictEqual(cancelCalls.length, before, 'no token: nothing is sent');
         assert.strictEqual(codeOf(t.entry), statusCodes.RUNNING);
 
-        // ===== L.5c: an unconfirmed submission is reported and not restartable =====
-        const jobName = 'clusterodx-0-unconfirmed';
+        // ===== L.5c: an unconfirmed submission, as left by the real submit path =====
         const taskId = '00000000-0000-4000-8000-0000000000ff';
-        const submittedAt = Date.now() - 5000;
-        registry.upsert({ jobName, taskId, state: 'submitting', owner: 'alice', ownerTenant: 'portals', queue: 'normal', imagesCount: 3,
-            submittedAt, submitFailedAt: submittedAt + 1000 });
-        provider.unconfirmedSubmissions.set(jobName, { token: alice, startedAt: submittedAt });
-        const entry = { taskInfo: { uuid: taskId, name: 'u', status: { code: statusCodes.FAILED } }, output: [],
-            abort: options => provider.destroyMachine(jobName, options) };
-        tasks.set(taskId, { token: 'owner', obj: entry });
+        await startRealTask(taskId);
+        await waitFor(() => (tasks.get(taskId).obj.taskInfo.status.code === statusCodes.FAILED), 'the failed submit marks the task FAILED');
+        const entry = tasks.get(taskId).obj;
+        assert.strictEqual(entry.abort, undefined, 'the entry written after a failed submit has no abort function');
+        const unconfirmed = provider.registry.forTask(taskId)[0];
+        const jobName = unconfirmed.jobName;
+        assert.strictEqual(unconfirmed.state, 'submitting');
+        assert.ok(provider.hasUnconfirmedSubmission(taskId));
         result = await info(taskId);
         assert.strictEqual(result.body.tapisStatus, 'UNCONFIRMED');
-        assert.strictEqual(result.body.tapisStatusAt, submittedAt + 1000);
-        result = await call(port, 'GET', `/task/${taskId}/tapis`);
-        assert.strictEqual(result.body.tapisStatus, 'UNCONFIRMED');
-        assert.strictEqual(result.body.tapisJobId, null);
+        assert.strictEqual(result.body.tapisStatusAt, unconfirmed.submitFailedAt);
+        const tapisAnswer = await call(port, 'GET', `/task/${taskId}/tapis`);
+        assert.strictEqual(tapisAnswer.body.tapisStatus, 'UNCONFIRMED', '/tapis and /info report the same record');
+        assert.strictEqual(tapisAnswer.body.tapisJobId, null);
+        assert.strictEqual(tapisAnswer.body.jobName, jobName);
         result = await call(port, 'POST', '/task/restart', JSON.stringify({ uuid: taskId }));
         assert.match(result.body.error, /submission_unconfirmed/, 'a restart is refused while the submission is unconfirmed');
         assert.strictEqual(result.body.success, undefined);
 
-        // A cancel waits for the job: requested, nothing closed, no Tapis call.
+        // A cancel for the failed task waits for the job: requested, nothing closed, no Tapis call.
         before = cancelCalls.length;
         removedDirs.length = 0;
         result = await cancel(taskId);
         assert.deepStrictEqual([result.status, result.body], [200, { success: false, cancel: 'requested' }]);
-        assert.strictEqual(codeOf(entry), statusCodes.FAILED);
+        assert.strictEqual(codeOf(entry), statusCodes.FAILED, 'not canceled while the job may exist');
         assert.deepStrictEqual(removedDirs, []);
         assert.strictEqual(cancelCalls.length, before);
+        result = await cancel(taskId); // WebODM resends
+        assert.deepStrictEqual(result.body, { success: false, cancel: 'requested' }, 'a resent cancel is still not confirmed');
+        assert.strictEqual(codeOf(entry), statusCodes.FAILED);
         result = await info(taskId);
         assert.deepStrictEqual([result.body.cancel, result.body.cancelReason], ['requested', 'awaiting_submission']);
 
         // The vacuum finds the job and cancels it: the waiting cancel is confirmed.
-        searchResult = [{ uuid: 'tj-late', name: jobName, appId: 'nodeodx-ls6', appVersion: '1.0.18', owner: 'alice', status: 'QUEUED', created: new Date(submittedAt).toISOString() }];
-        cancelMode = 'ok';
-        await provider.vacuum({
+        const vacuumDeps = {
             nodes: { find: () => undefined, filter: () => [], remove() {} },
             routetable: { findByNode: async () => ({}), removeByNode: async () => {} },
             tasktable: tasktableMock
-        });
+        };
+        searchResult = [{ uuid: 'tj-late', name: jobName, appId: 'nodeodx-ls6', appVersion: '1.0.18', owner: 'alice', status: 'QUEUED', created: new Date().toISOString() }];
+        cancelMode = 'ok';
+        await provider.vacuum(vacuumDeps);
         assert.deepStrictEqual(cancelCalls.slice(before), ['/v3/jobs/tj-late/cancel']);
         assert.strictEqual(codeOf(entry), statusCodes.CANCELED, 'the cancel completes once the job is cancelled');
         result = await info(taskId);
@@ -258,6 +296,48 @@ const call = (port, method, route, body = null) => new Promise((resolve, reject)
         assert.notStrictEqual(result.body.tapisStatus, 'UNCONFIRMED');
         result = await cancel(taskId);
         assert.deepStrictEqual(result.body, { success: true, cancel: 'confirmed' });
+
+        // ===== a first cancel on a failed task with an unconfirmed submission also waits =====
+        searchResult = [];
+        const failedId = '00000000-0000-4000-8000-0000000000fe';
+        await startRealTask(failedId);
+        await waitFor(() => (tasks.get(failedId).obj.taskInfo.status.code === statusCodes.FAILED), 'second failed submit');
+        result = await cancel(failedId);
+        assert.deepStrictEqual(result.body, { success: false, cancel: 'requested' });
+        assert.strictEqual(codeOf(tasks.get(failedId).obj), statusCodes.FAILED);
+
+        // ===== a cancel before the submission is recorded is not confirmed until the submit ends =====
+        const earlyId = '00000000-0000-4000-8000-0000000000fd';
+        const realValidate = provider.validateToken;
+        provider.validateToken = async () => { await sleep(400); throw httpError(401); };
+        removedDirs.length = 0;
+        const early = startRealTask(earlyId);
+        await sleep(100); // the submission is under way; no job is recorded yet
+        result = await cancel(earlyId);
+        assert.deepStrictEqual(result.body, { success: false, cancel: 'requested' }, 'not confirmed while createNode may still create the job');
+        assert.strictEqual(codeOf(tasks.get(earlyId).obj), statusCodes.RUNNING);
+        await early;
+        await waitFor(() => (tasks.get(earlyId).obj.taskInfo.status.code === statusCodes.CANCELED), 'no job was created, so the cancel completes');
+        result = await info(earlyId);
+        assert.strictEqual(result.body.cancel, 'confirmed');
+        assert.strictEqual(codeOf(tasks.get(earlyId).obj), statusCodes.CANCELED, 'the failed submit does not overwrite the canceled status');
+        assert.strictEqual(provider.creatingNodes.size, 0);
+        provider.validateToken = realValidate;
+
+        // ===== a cancel state never acts on a newer entry of the same task =====
+        cancelMode = 'slow';
+        t = seedTask();
+        result = await cancel(t.taskId);
+        assert.deepStrictEqual(result.body, { success: false, cancel: 'requested' });
+        const newer = { taskInfo: { uuid: t.taskId, name: 'again', status: { code: statusCodes.RUNNING } }, output: [], abort: () => {} };
+        tasks.set(t.taskId, { token: 'owner', obj: newer }); // the task was started again
+        await sleep(900);
+        assert.strictEqual(tasks.get(t.taskId).obj, newer, 'the old cancel did not replace the new entry');
+        assert.strictEqual(codeOf(newer), statusCodes.RUNNING, 'nor change its status');
+        assert.strictEqual(await taskCancel.isRequested(t.taskId), false);
+        result = await info(t.taskId);
+        assert.ok(!('cancel' in result.body), 'the new entry reports no cancel');
+        cancelMode = 'ok';
 
         // ===== the cancel state belongs to the task table entry =====
         taskCancel.reset();

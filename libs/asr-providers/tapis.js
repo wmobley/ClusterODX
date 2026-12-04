@@ -174,6 +174,8 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         // Submissions Tapis did not answer (timeout, no response, 5xx): jobName -> { token, startedAt }.
         // The token stays in memory; the vacuum uses it to look the job up again.
         this.unconfirmedSubmissions = new Map();
+        // Host names of createNode calls in progress (their job may not be recorded yet).
+        this.creatingNodes = new Set();
     }
 
     async initialize() {
@@ -532,11 +534,13 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                 const taskInfo = Object.assign({
                     uuid: taskId, name: taskId, dateCreated: Date.now(), progress: 0, processingTime: -1
                 }, info || {}, { status: { code: statusCodes.FAILED, errorMessage: message } });
-                await tasktable.add(taskId, Object.assign({}, existing || {}, {
+                const failedEntry = Object.assign({}, existing || {}, {
                     taskInfo,
                     output: ((existing && existing.output) || []).concat(message),
                     abort: null
-                }), token);
+                });
+                await tasktable.add(taskId, failedEntry, token);
+                taskCancel.rebind(taskId, failedEntry);
                 logger.info(`[TAPIS] task ${taskId} failed because its Tapis job ended: ${message}`);
             } catch (error) {
                 logger.warn(`[TAPIS] could not fail task ${taskId}: ${error.message}`);
@@ -1024,6 +1028,8 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         };
         const markUnreachable = (record, reason) => this.markUnreachable(record.jobName, reason, { dryRun });
         const maxUnauthorized = Number(this.getConfig('tapis.maxUnauthorizedCancelRetries', 3)) || 3;
+        // Name lookups allowed in one sweep, so unconfirmed submissions cannot hold up cancel retries and worker cleanup.
+        const lookupBudget = { left: this.getMaxReconcileConcurrency() };
 
         try {
             // Local hygiene first, with or without a token. A Tapis worker that has not
@@ -1069,7 +1075,10 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                 if (!tapisNodes.some(n => String(n) === key)) offline.delete(key);
             }
 
-            for (const record of this.registry.open()) {
+            // Records whose job lookup waited longest go first, so a per-sweep lookup budget
+            // reaches every unconfirmed submission in turn (the sort is stable for the rest).
+            const lastLookup = record => (!record.tapisJobId && (this.unconfirmedSubmissions.get(record.jobName) || {}).lastLookupAt) || 0;
+            for (const record of this.registry.open().sort((a, b) => lastLookup(a) - lastLookup(b))) {
                 try {
                     const token = record.tapisJobId ? this.tokenFor(record.tapisJobId) : null;
                     const age = now - Number(record.submittedAt || record.createdAt || now);
@@ -1081,15 +1090,26 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
 
                     if (!record.tapisJobId) {
                         // Submitted but never confirmed; Tapis may or may not have created it.
+                        const held = this.isUnconfirmedRecord(record) ? this.heldSubmission(record.jobName, now) : null;
+                        const unconfirmedFor = now - Number(record.submitFailedAt || now);
                         if (age > this.maxQueueWaitMs(record.queue) + graceMs) {
                             await act(record, 'close never-confirmed submission', async () => {
                                 this.recordState(record.jobName, STATES.DONE, { doneReason: 'never confirmed' });
                                 this.unconfirmedSubmissions.delete(record.jobName);
-                                await this.settleTaskCancel(record.taskId, false, 'submission_unconfirmed');
+                                await this.settleTaskCancel(record.taskId, false, 'submission_unconfirmed', { final: true });
                             });
-                        } else {
+                        } else if (this.isUnconfirmedRecord(record) && !held && unconfirmedFor > this.getUnconfirmedNoLookupMs()) {
+                            // No usable credential to look the job up (ClusterODX restarted, or the token
+                            // expired): the task is released; a worker registering for a late job is
+                            // cancelled when worker.cancelUnknownJobs is on.
+                            await act(record, 'close unconfirmed submission with no usable token', async () => {
+                                logger.warn(`[TAPIS] submission ${record.jobName} stays unconfirmed with no usable token after ${Math.round(unconfirmedFor / 60000)} min; closing the record (user ${record.owner}@${record.ownerTenant || ''})`);
+                                this.recordState(record.jobName, STATES.DONE, { doneReason: 'unconfirmed, no usable token' });
+                                await this.settleTaskCancel(record.taskId, false, 'submission_unconfirmed', { final: true });
+                            });
+                        } else if (held) {
                             // Look for the job again: Tapis may have created it after the first lookup gave up.
-                            await this.resolveUnconfirmedSubmission(record, { now, act, cancelRecord, tasktable });
+                            await this.resolveUnconfirmedSubmission(record, held, { now, act, cancelRecord, budget: lookupBudget });
                         }
                         continue;
                     }
@@ -1280,19 +1300,31 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         return { tapisStatus: (record && record.tapisStatus) || null, tapisStatusAt: (record && record.tapisStatusAt) || null };
     }
 
-    taskStatusFields(taskId) {
+    // The registry record that stands for a task in its answers: an unconfirmed
+    // submission first, otherwise the newest record.
+    recordForTask(taskId) {
         if (!this.registry) return null;
         const records = this.registry.forTask(taskId);
-        return this.statusFields(records.find(record => this.isUnconfirmedRecord(record)) || records[0] || null);
+        return records.find(record => this.isUnconfirmedRecord(record)) || records[0] || null;
+    }
+
+    taskStatusFields(taskId) {
+        return this.registry ? this.statusFields(this.recordForTask(taskId)) : null;
     }
 
     // Tell the task-cancel state that Tapis confirmed the job gone (confirmed) or that
-    // the cancel did not go through (reason). Does nothing when no cancel was requested.
-    async settleTaskCancel(taskId, confirmed, reason) {
+    // the cancel did not go through (reason; `final` when nothing will retry it). A
+    // confirmation counts only once no job of the task is still open: a cancel waiting
+    // on another job of the task keeps waiting. Does nothing when no cancel was requested.
+    async settleTaskCancel(taskId, confirmed, reason, options) {
         if (!taskId) return;
         try {
-            if (confirmed) await taskCancel.confirm(taskId);
-            else taskCancel.fail(taskId, reason);
+            if (confirmed) {
+                const open = this.registry && this.registry.forTask(taskId).some(record => TapisJobRegistry.OPEN_STATES.has(record.state));
+                if (!open) await taskCancel.confirm(taskId);
+            } else {
+                await taskCancel.fail(taskId, reason, options);
+            }
         } catch (error) {
             logger.warn(`[TAPIS] could not settle the cancel of task ${taskId}: ${error.message}`);
         }
@@ -1380,24 +1412,35 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         return this.recordState(record.jobName, STATES.UNREACHABLE, { reason, unreachableAt: Date.now() });
     }
 
-    // Whether the task can still use a job that turns up late: its task table entry is
-    // queued or running and nobody asked to cancel it.
-    async isTaskLive(taskId, tasktable) {
-        if (!taskId || taskCancel.isRequested(taskId)) return false;
-        const entry = await tasktable.lookup(taskId);
-        const code = entry && entry.taskInfo && entry.taskInfo.status && entry.taskInfo.status.code;
-        return code === statusCodes.QUEUED || code === statusCodes.RUNNING;
+    // The in-memory credential held for an unconfirmed submission, or null. A token
+    // that has expired is dropped: Tapis would only answer 401 to it.
+    heldSubmission(jobName, now) {
+        const held = this.unconfirmedSubmissions.get(jobName);
+        if (!held) return null;
+        const identity = extractUserFromToken(held.token);
+        if (identity && identity.expiresAt && identity.expiresAt <= now) {
+            this.unconfirmedSubmissions.delete(jobName);
+            return null;
+        }
+        return held;
+    }
+
+    getUnconfirmedNoLookupMs() {
+        const minutes = Number(this.getConfig('tapis.unconfirmedNoLookupMinutes', 30));
+        return (Number.isFinite(minutes) && minutes >= 0 ? minutes : 30) * 60 * 1000;
     }
 
     // One vacuum look for the Tapis job of an unconfirmed submission (see
-    // isUnconfirmedRecord). A found job is adopted when its task is still live and
-    // cancelled through the Tapis API otherwise. At most `tapis.maxReconcileConcurrency`
-    // lookups run at once; a lookup that finds no room waits for the next sweep.
-    async resolveUnconfirmedSubmission(record, { now, act, cancelRecord, tasktable }) {
-        const held = this.unconfirmedSubmissions.get(record.jobName);
-        if (!held || !this.isUnconfirmedRecord(record)) return;
+    // isUnconfirmedRecord). A job found now is always cancelled through the Tapis API:
+    // by the time a submission is unconfirmed its task has already failed or been
+    // cancelled, so nothing is waiting to use the job. At most
+    // `tapis.maxReconcileConcurrency` lookups run at once and per sweep (`budget.left`);
+    // a lookup that finds no room waits for the next sweep.
+    async resolveUnconfirmedSubmission(record, held, { now, act, cancelRecord, budget }) {
         if (!(Number(this.getConfig('tapis.submitReconcileSeconds', 120)) > 0)) return;
-        if (activeReconciles >= this.getMaxReconcileConcurrency()) return;
+        if (budget.left <= 0 || activeReconciles >= this.getMaxReconcileConcurrency()) return;
+        budget.left--;
+        held.lastLookupAt = Date.now();
         let found;
         activeReconciles++;
         try {
@@ -1412,8 +1455,7 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         if (!job) return;
         // The lookup awaited; the record may have moved on.
         if (!this.isUnconfirmedRecord(this.registry.get(record.jobName))) return;
-        const live = await this.isTaskLive(record.taskId, tasktable);
-        await act(record, live ? 'adopt late-confirmed job' : 'cancel late-confirmed job', async () => {
+        await act(record, 'cancel late-confirmed job', async () => {
             const identity = extractUserFromToken(held.token);
             const accepted = this.recordUpsert(Object.assign({
                 jobName: record.jobName,
@@ -1426,6 +1468,7 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                 tapisStatusAt: String(job.status || '') ? now : undefined
             }, identity ? { ownerUsername: identity.username, ownerTenant: identity.tenantId, ownerVerified: true } : {}));
             this.unconfirmedSubmissions.delete(record.jobName);
+            // Held so a cancel that Tapis does not accept now can be retried by later sweeps.
             this.activeJobs.set(job.uuid, {
                 jobId: record.jobName,
                 imagesCount: record.imagesCount,
@@ -1435,33 +1478,7 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                 tapisJobOwner: identity ? identity.username : null,
                 tapisJobOwnerTenant: identity ? identity.tenantId : null
             });
-            if (!live) {
-                await cancelRecord(accepted, held.token, 'task no longer active');
-                return;
-            }
-            const pending = {
-                taskId: record.taskId || record.jobName,
-                jobId: record.jobName,
-                tapisJobId: job.uuid,
-                imagesCount: record.imagesCount,
-                taskOptions: Array.isArray(record.taskOptions) ? record.taskOptions : [],
-                fileNames: Array.isArray(record.fileNames) ? record.fileNames : [],
-                tmpPath: record.tmpPath || null,
-                pathImport: record.pathImport || null,
-                submissionParams: record.submissionParams || {},
-                token: held.token,
-                nodeUser: identity ? identity.fullUser : null,
-                tapisJobOwner: identity ? identity.username : null,
-                tapisJobOwnerTenant: identity ? identity.tenantId : null,
-                submittedJobs: [{ tapisJobId: job.uuid, jobName: record.jobName }],
-                checkpointResume: record.checkpointResume === true,
-                resumeTaskUuid: record.resumeOf || null,
-                resumeNewUuid: record.newUuid || null,
-                resumeClass: record.class || null
-            };
-            this.pendingTasks.set(pending.jobId, pending);
-            this.pendingTasks.set(pending.tapisJobId, pending);
-            this.pendingTasks.set(pending.taskId, pending);
+            await cancelRecord(accepted, held.token, 'task no longer active');
         });
     }
 
@@ -1685,7 +1702,29 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         return { primaryJobId: uuid, submittedJobs: [{ tapisJobId: uuid, jobName: job.name }] };
     }
 
+    // While this runs, a cancel for the task cannot be answered "confirmed": the job may
+    // still be created. Every way out settles a cancel that is waiting: a job that was
+    // cancelled, or a cancel that failed, settles it where that happens; when no job
+    // exists (token refused, definite rejection) the cancel is complete here. An
+    // unconfirmed submission keeps the cancel waiting for the vacuum.
     async createNode(req, imagesCount, token, hostname, status, taskOptions = [], fileNames = [], tmpPath = null, clusterTaskId = null, pathImport = null, submissionParams = {}, extraEnvVariables = [], resume = null) {
+        this.creatingNodes.add(hostname);
+        try {
+            return await this.createNodeJob(req, imagesCount, token, hostname, status, taskOptions, fileNames, tmpPath, clusterTaskId, pathImport, submissionParams, extraEnvVariables, resume);
+        } catch (error) {
+            const record = this.registry && this.registry.get(hostname);
+            const jobOpen = record && record.tapisJobId && TapisJobRegistry.OPEN_STATES.has(record.state);
+            if (!this.isUnconfirmedRecord(record) && !jobOpen) {
+                this.creatingNodes.delete(hostname);
+                await this.settleTaskCancel(clusterTaskId || hostname, true);
+            }
+            throw error;
+        } finally {
+            this.creatingNodes.delete(hostname);
+        }
+    }
+
+    async createNodeJob(req, imagesCount, token, hostname, status, taskOptions = [], fileNames = [], tmpPath = null, clusterTaskId = null, pathImport = null, submissionParams = {}, extraEnvVariables = [], resume = null) {
         if (!token) throw new Error('Tapis token is required for Tapis-backed task creation');
         if (!this.canHandle(imagesCount)) throw new Error(`Cannot handle ${imagesCount} images.`);
 
@@ -1853,8 +1892,9 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
     async retryParkedCancel(identifier, options = {}) {
         const record = this.registry && this.registry.get(identifier);
         const open = [STATES.CANCEL_REQUESTED, STATES.CANCEL_FAILED, STATES.UNREACHABLE];
-        if (record && !record.tapisJobId && record.state === STATES.SUBMITTING) {
-            // Tapis may or may not have created the job; nothing can be cancelled until it is known.
+        if ((!record && this.creatingNodes.has(identifier)) || (record && !record.tapisJobId && record.state === STATES.SUBMITTING)) {
+            // The submission is in progress or Tapis may or may not have created the job;
+            // nothing can be cancelled until it is known.
             return { found: false, confirmed: false, awaiting: true };
         }
         if (!record || !record.tapisJobId || !open.includes(record.state)) return { found: false, confirmed: true };

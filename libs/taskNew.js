@@ -23,6 +23,7 @@ const fs = require('fs');
 const config = require('../config');
 const Curl = require('node-libcurl').Curl;
 const tasktable = require('./tasktable');
+const taskCancel = require('./taskCancel');
 const routetable = require('./routetable');
 const nodes = require('./nodes');
 const odmOptions = require('./odmOptions');
@@ -552,8 +553,17 @@ module.exports = {
                 if (taskTableEntry){
                     const taskInfo = taskTableEntry.taskInfo;
                     if (taskInfo){
+                        // A task whose cancel was confirmed meanwhile stays canceled.
+                        if (taskInfo.status.code === statusCodes.CANCELED) {
+                            utils.rmdir(tmpPath);
+                            eventEmitter.emit('close');
+                            return;
+                        }
                         taskInfo.status.code = statusCodes.FAILED;
-                        await tasktable.add(uuid, { taskInfo, output: [err.message] }, token);
+                        const failedEntry = { taskInfo, output: [err.message] };
+                        await tasktable.add(uuid, failedEntry, token);
+                        // A cancel waiting on this task stays with the task's entry.
+                        taskCancel.rebind(uuid, failedEntry);
                         logger.warn(`Cannot forward task ${uuid} (user ${describeTokenUser(token)}) to processing node ${node}: ${err.message}`);
                     }
                 }

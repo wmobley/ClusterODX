@@ -9,13 +9,14 @@ const os = require('os');
 const path = require('path');
 const logger = require('../libs/logger');
 const statusCodes = require('../libs/statusCodes');
+const taskCancel = require('../libs/taskCancel');
 const TapisProvider = require('../libs/asr-providers/tapis');
 const TapisJobRegistry = require('../libs/tapisJobRegistry');
 
 const { STATES } = TapisJobRegistry;
 const HOUR = 3600 * 1000;
-const makeJwt = username => {
-    const payload = Buffer.from(JSON.stringify({ 'tapis/username': username, 'tapis/tenant_id': 'portals', exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
+const makeJwt = (username, ttlSeconds = 3600) => {
+    const payload = Buffer.from(JSON.stringify({ 'tapis/username': username, 'tapis/tenant_id': 'portals', exp: Math.floor(Date.now() / 1000) + ttlSeconds })).toString('base64url');
     return `header.${payload}.signature`;
 };
 const timeoutError = () => { const e = new Error('timeout of 1ms exceeded'); e.code = 'ECONNABORTED'; return e; };
@@ -111,7 +112,7 @@ const makeProvider = async (extra = {}) => {
         assert.strictEqual(provider.hasUnconfirmedSubmission('task-failed'), false);
         assert.strictEqual(provider.findPendingTask('task-failed'), null, 'a failed task is not given the job');
 
-        // ===== L.5a: a job that turns up late for a live task is adopted =====
+        // ===== a job that turns up late is cancelled even when its task still looks active =====
         cancels.length = 0;
         searchHits = [];
         await submit(provider, 'clusterodx-10-late-live', 'task-live', statusCodes.RUNNING);
@@ -119,15 +120,91 @@ const makeProvider = async (extra = {}) => {
         searchHits = [hit('clusterodx-10-late-live', 'late-live-uuid')];
         await provider.vacuum(deps);
         await provider.registry.flush();
-        assert.deepStrictEqual(cancels, [], 'a live task keeps its job');
+        assert.deepStrictEqual(cancels, ['/v3/jobs/late-live-uuid/cancel'], 'always cancelled through the Tapis API');
         record = provider.registry.get('clusterodx-10-late-live');
-        assert.strictEqual(record.state, STATES.SUBMITTED);
-        assert.strictEqual(record.tapisJobId, 'late-live-uuid');
+        assert.strictEqual(record.state, STATES.DONE);
         assert.strictEqual(record.ownerVerified, true);
-        const pending = provider.findPendingTask('task-live');
-        assert.ok(pending && pending.tapisJobId === 'late-live-uuid' && pending.token === token, 'adopted as the task\'s pending job');
-        assert.ok(provider.activeJobs.has('late-live-uuid'));
+        assert.strictEqual(provider.findPendingTask('task-live'), null, 'no pending entry is left behind');
         assert.strictEqual(provider.hasUnconfirmedSubmission('task-live'), false);
+
+        // ===== an expired held token is dropped; with no usable token the record closes after the bound =====
+        searchHits = [];
+        searches.length = 0;
+        const expired = makeJwt('alice', -30);
+        await assert.rejects(provider.createNode({}, 10, expired, 'clusterodx-10-expired', { aborted: false }, [], [], null, 'task-expired', '/corral/x', {}), /timeout/);
+        assert.ok(provider.hasUnconfirmedSubmission('task-expired'));
+        searches.length = 0;
+        await provider.vacuum(deps);
+        assert.deepStrictEqual(searches.filter(q => q.includes('expired')), [], 'an expired token is not used for lookups');
+        assert.strictEqual(provider.unconfirmedSubmissions.has('clusterodx-10-expired'), false, 'the expired token is dropped');
+        assert.ok(provider.hasUnconfirmedSubmission('task-expired'), 'still held back inside the bound');
+        provider.registry.upsert({ jobName: 'clusterodx-10-expired', submitFailedAt: Date.now() - 40 * 60 * 1000 });
+        messages.length = 0;
+        await provider.vacuum(deps);
+        assert.strictEqual(provider.registry.get('clusterodx-10-expired').state, STATES.DONE);
+        assert.strictEqual(provider.registry.get('clusterodx-10-expired').doneReason, 'unconfirmed, no usable token');
+        assert.strictEqual(provider.hasUnconfirmedSubmission('task-expired'), false, 'the task can be started again');
+        assert.ok(messages.some(m => m.includes('no usable token') && m.includes('clusterodx-10-expired')), 'the closure is logged');
+
+        // After a restart there is no held token at all; the bound is configurable.
+        provider = await makeProvider({ tapis: { unconfirmedNoLookupMinutes: 5 } });
+        install(provider);
+        provider.registry.upsert({ jobName: 'clusterodx-10-restart', taskId: 'task-restart', state: STATES.SUBMITTING, owner: 'alice', ownerTenant: 'portals',
+            queue: 'vm-small', submittedAt: Date.now() - 20 * 60 * 1000, submitFailedAt: Date.now() - 3 * 60 * 1000 });
+        await provider.vacuum(deps);
+        assert.ok(provider.hasUnconfirmedSubmission('task-restart'), 'inside the bound');
+        provider.registry.upsert({ jobName: 'clusterodx-10-restart', submitFailedAt: Date.now() - 6 * 60 * 1000 });
+        await provider.vacuum(deps);
+        assert.strictEqual(provider.hasUnconfirmedSubmission('task-restart'), false, 'past tapis.unconfirmedNoLookupMinutes');
+
+        // ===== lookups per sweep are bounded; the rest wait for the next sweep =====
+        provider = await makeProvider({ tapis: { maxReconcileConcurrency: 2 } });
+        install(provider);
+        searchHits = [];
+        for (let i = 0; i < 4; i++) {
+            provider.registry.upsert({ jobName: `clusterodx-10-many-${i}`, taskId: `task-many-${i}`, state: STATES.SUBMITTING, owner: 'alice', ownerTenant: 'portals',
+                queue: 'vm-small', submittedAt: Date.now(), submitFailedAt: Date.now() });
+            provider.unconfirmedSubmissions.set(`clusterodx-10-many-${i}`, { token, startedAt: Date.now() });
+        }
+        searches.length = 0;
+        await provider.vacuum(deps);
+        assert.strictEqual(searches.length, 2, 'only the per-sweep budget of lookups runs');
+        await provider.vacuum(deps);
+        assert.strictEqual(searches.length, 4, 'the next sweep continues');
+        assert.strictEqual(new Set(searches).size >= 3, true);
+
+        // ===== a cancel waiting on one job is not confirmed by another job of the task closing =====
+        provider = await makeProvider();
+        install(provider);
+        let finalized = 0;
+        const entry = {};
+        provider.registry.upsert({ jobName: 'clusterodx-10-first', taskId: 'task-two', tapisJobId: 'first-uuid', state: STATES.DONE, owner: 'alice', ownerTenant: 'portals' });
+        provider.registry.upsert({ jobName: 'clusterodx-10-second', taskId: 'task-two', tapisJobId: 'second-uuid', state: STATES.SUBMITTED, owner: 'alice', ownerTenant: 'portals' });
+        taskCancel.reset();
+        const view = await taskCancel.request('task-two', entry, { run: async () => ({ confirmed: false, awaiting: true }), finalize: async () => { finalized++; }, waitMs: 20 });
+        assert.strictEqual(view.cancel, 'requested');
+        await provider.settleTaskCancel('task-two', true);
+        assert.strictEqual(finalized, 0, 'another job of the task is still open');
+        assert.strictEqual(taskCancel.view('task-two', entry).cancel, 'requested');
+        provider.registry.setState('second-uuid', STATES.DONE);
+        await provider.settleTaskCancel('task-two', true);
+        assert.strictEqual(finalized, 1, 'confirmed once no job of the task is open');
+        assert.strictEqual(taskCancel.view('task-two', entry).cancel, 'confirmed');
+        await provider.settleTaskCancel('task-two', true);
+        assert.strictEqual(finalized, 1, 'finalized once');
+        taskCancel.reset();
+
+        // A state for an entry that is no longer the live one is dropped and never finalizes.
+        let live = {};
+        taskCancel.useEntryLookup(async () => live);
+        const old = {};
+        live = old;
+        await taskCancel.request('task-stale', old, { run: async () => ({ confirmed: false, awaiting: true }), finalize: async () => { finalized++; }, waitMs: 20 });
+        live = {}; // replaced by a newer entry
+        assert.strictEqual(await taskCancel.isRequested('task-stale'), false);
+        assert.strictEqual(await taskCancel.confirm('task-stale'), false);
+        assert.strictEqual(finalized, 1);
+        taskCancel.reset();
 
         // ===== never found: closed after the queue wait plus grace, not looked up again =====
         searchHits = [];
@@ -168,6 +245,8 @@ const makeProvider = async (extra = {}) => {
         // Now there is room: the sweep runs the deferred lookup and finds the job.
         searchHits = [hit('clusterodx-10-cap-b', 'cap-b-uuid')];
         cancels.length = 0;
+        // The per-sweep budget equals the cap (1 here); the sweeps take the submissions in turn.
+        await provider.vacuum(deps);
         await provider.vacuum(deps);
         assert.ok(searches.some(s => s.includes('cap-b')), 'the sweep ran the deferred lookup');
         assert.ok(cancels.includes('/v3/jobs/cap-b-uuid/cancel'), 'and cancelled the late job of the failed task');

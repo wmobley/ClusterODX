@@ -48,6 +48,7 @@ module.exports = {
         utils.cleanupTemporaryDirectory(config.stale_uploads_timeout);
         await routetable.initialize();
         await tasktable.initialize();
+        taskCancel.useEntryLookup(taskId => tasktable.lookup(taskId));
         const splatTasks = new (require('./splatTasks').SplatTasks)(config.splat, {sharedPathMappings: config.node_shared_path_mappings});
         module.exports.splatTasks = splatTasks;
         require('./splatInstance').instance = splatTasks;
@@ -798,13 +799,18 @@ module.exports = {
                                         logger.info(`Task ${taskId} aborted via ${pathname}`);
                                     };
 
-                                    if (taskTableEntry.abort){
+                                    // A task that no longer has an abort function can still own a Tapis
+                                    // submission that is not confirmed: the job may exist, so the cancel
+                                    // waits (it completes when the vacuum finds and cancels the job).
+                                    const provider = tapisProvider();
+                                    const waitsOnSubmission = !taskTableEntry.abort && provider && provider.hasUnconfirmedSubmission(taskId);
+                                    if (taskTableEntry.abort || waitsOnSubmission){
                                         // Confirmed means Tapis accepted the cancel (or there was nothing to
                                         // cancel). Until then the task is kept: a cancel that Tapis has not
                                         // confirmed is answered "requested", a failed one "failed".
                                         const requestToken = await requestTokenForTapis(taskId);
                                         const view = await taskCancel.request(taskId, taskTableEntry, Object.assign({
-                                            run: () => taskTableEntry.abort({ token: requestToken }),
+                                            run: waitsOnSubmission ? async () => ({ confirmed: false, awaiting: true }) : () => taskTableEntry.abort({ token: requestToken }),
                                             finalize: finish,
                                             token: requestToken
                                         }, cancelTiming()));
@@ -910,7 +916,9 @@ module.exports = {
                             }
                             const provider = asrProvider.get();
                             const registry = provider && provider.registry && typeof provider.registry.get === 'function' ? provider.registry : null;
-                            const record = registry ? registry.get(taskId) : null;
+                            // The same record that /info reports from.
+                            const record = provider && typeof provider.recordForTask === 'function'
+                                ? provider.recordForTask(taskId) : (registry ? registry.get(taskId) : null);
                             const liveNode = await routetable.lookupNode(taskId);
                             const liveJobId = liveNode && typeof liveNode.getTapisJobId === 'function' ? liveNode.getTapisJobId() : null;
                             const statusProvider = tapisProvider();
