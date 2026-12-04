@@ -58,4 +58,28 @@ const ownerLabel = (token, fallback = null) => {
     return owner.includes('@') || !tenant ? owner : `${owner}@${tenant}`;
 };
 
-module.exports = { extractUserFromToken, describeTokenUser, nodeOwnedBy, ownerLabel };
+// A verified identity is one a cloud provider produced after the Tapis service
+// accepted the token. Plain objects, including the result of extractUserFromToken,
+// are never verified: membership is tracked here, so a plain object never counts as verified.
+const verifiedIdentities = new WeakSet();
+
+const markVerified = identity => {
+    if (!identity || typeof identity !== 'object') throw new Error('identity required');
+    const verified = Object.freeze(Object.assign({}, identity, { verified: true }));
+    verifiedIdentities.add(verified);
+    return verified;
+};
+
+const isVerifiedIdentity = identity => !!identity && typeof identity === 'object' && verifiedIdentities.has(identity);
+
+// True when two identities name the same Tapis user: username compared
+// case-insensitively, tenant compared exactly (ignoring case of the id).
+const sameIdentity = (a, b) => {
+    if (!a || !b) return false;
+    const norm = value => String(value || '').trim().toLowerCase();
+    const username = norm(a.username);
+    const tenant = norm(a.tenantId);
+    return !!username && !!tenant && username === norm(b.username) && tenant === norm(b.tenantId);
+};
+
+module.exports = { extractUserFromToken, describeTokenUser, nodeOwnedBy, ownerLabel, markVerified, isVerifiedIdentity, sameIdentity };

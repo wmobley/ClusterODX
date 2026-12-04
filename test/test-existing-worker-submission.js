@@ -135,7 +135,7 @@ async function main() {
     assert.strictEqual(field(init, 'import_path'), '/worker-a/shared/project/9/task/images');
     assert.strictEqual(field(init, 'name'), 'Flight');
     assert.strictEqual(field(init, 'dateCreated'), '1700000000000');
-    assert.strictEqual(field(init, 'webhook'), 'https://callback.example/complete');
+    assert.strictEqual(field(init, 'webhook'), undefined, 'a client-supplied callback URL is not forwarded for Tapis tasks');
     assert.strictEqual(field(init, 'outputs'), 'all.zip');
     assert.strictEqual(field(init, 'skipPostProcessing'), 'true');
     assert.ok(init.headers.includes(`set-uuid: ${TASK_ID}`));

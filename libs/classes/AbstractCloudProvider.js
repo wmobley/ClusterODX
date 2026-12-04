@@ -22,6 +22,13 @@ module.exports = class AbstractCloudProvider{
         logger.info(`Cloud: ${this.constructor.name}`);
     }
 
+    // True when validate() proves the identity of the caller (and returns it as
+    // `identity`), so task routes can be restricted to the task owner. Providers
+    // that only check a shared secret leave this false.
+    get verifiesTokens(){
+        return false;
+    }
+
     // Providers should override this function to validate a user token
     // and optionally provide a list of restrictions on the user
     

@@ -106,9 +106,15 @@ module.exports = {
     },
 
     findByToken: async function(token, activeOnly = false){
+        return this.findWhere(taskId => routes[taskId].token === token, activeOnly);
+    },
+
+    // Routes whose task id satisfies `predicate`; with activeOnly, routes whose
+    // worker no longer knows the task are left out.
+    findWhere: async function(predicate, activeOnly = false){
         const result = {};
         for (let taskId in routes){
-            if (routes[taskId].token === token){
+            if (predicate(taskId)){
                 result[taskId] = routes[taskId];
             }
         }

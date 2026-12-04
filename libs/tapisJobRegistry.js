@@ -92,6 +92,14 @@ class TapisJobRegistry {
         return null;
     }
 
+    // Every record for a ClusterODX task id, newest first.
+    forTask(taskId) {
+        if (!taskId) return [];
+        return this.all()
+            .filter(record => record.taskId === taskId)
+            .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+    }
+
     upsert(partial) {
         if (!partial || typeof partial !== 'object') throw new Error('registry record required');
         const existing = partial.jobName ? this.records.get(partial.jobName) : this.get(partial.tapisJobId || partial.taskId);

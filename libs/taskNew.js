@@ -53,6 +53,12 @@ const assureUniqueFilename = (dstPath, filename) => {
     });
 };
 
+// Tapis workers are never told a client-supplied callback URL.
+const isTapisTask = () => {
+    const provider = asrProvider.get();
+    return !!provider && typeof provider.getDriverName === 'function' && provider.getDriverName() === 'tapis';
+};
+
 const getUuid = async (req) => {
     if (req.headers['set-uuid']){
         const userUuid = req.headers['set-uuid'];
@@ -146,7 +152,7 @@ module.exports = {
                 }
 
                 else if (fieldname === 'webhook' && val){
-                    params.webhook = val;
+                    if (!isTapisTask()) params.webhook = val;
                 }
 
                 else if (fieldname === 'import_path' && val){
@@ -432,7 +438,7 @@ module.exports = {
                             contents: "true"
                         });
                     }
-                    if (webhook){
+                    if (webhook && !isTapisTask()){
                         body.push({
                             name: 'webhook',
                             contents: webhook
@@ -520,7 +526,9 @@ module.exports = {
                 status.aborted = true;
             });
 
-            const abortTask = () => {
+            // `options.token` is a request token Tapis has accepted for the task's
+            // owner; it is used for this one cancel only.
+            const abortTask = (options = {}) => {
                 eventEmitter.emit('abort');
                 if (sharedSource && node) {
                     Promise.resolve(node.taskCancel(uuid)).catch(error => logger.warn(`Shared task cancellation failed: ${error.message}`));
@@ -529,9 +537,13 @@ module.exports = {
                     const asr = asrProvider.get();
                     // destroyMachine is asynchronous; a failed cancellation must be a
                     // warning here, never an unhandled rejection.
-                    Promise.resolve()
-                        .then(() => asr.destroyMachine(dmHostname))
-                        .catch(e => logger.warn(`Could not destroy machine ${dmHostname} (user ${describeTokenUser(token)}): ${e.message || e}`));
+                    // The result ({ confirmed }) tells the caller whether the cancel took effect.
+                    return Promise.resolve()
+                        .then(() => asr.destroyMachine(dmHostname, options))
+                        .catch(e => {
+                            logger.warn(`Could not destroy machine ${dmHostname} (user ${describeTokenUser(token)}): ${e.message || e}`);
+                            return { confirmed: false };
+                        });
                 }
             };
 

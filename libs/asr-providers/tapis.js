@@ -10,7 +10,7 @@ const tapisTaskOptions = require('../tapisTaskOptions');
 const nodeodxExtraOptions = require('../nodeodx-extra-options');
 const logger = require('../logger');
 const statusCodes = require('../statusCodes');
-const { extractUserFromToken, describeTokenUser } = require('../tapisIdentity');
+const { extractUserFromToken, describeTokenUser, isVerifiedIdentity } = require('../tapisIdentity');
 const { cancelTapisJob, isTerminalOutcome } = require('../tapisCancel');
 const TapisJobRegistry = require('../tapisJobRegistry');
 const tapisCheckpoint = require('../tapisCheckpoint');
@@ -1256,6 +1256,54 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         }
     }
 
+    // Run `fn` after every earlier call with the same key has finished.
+    withKeyLock(key, fn) {
+        if (!this.keyLocks) this.keyLocks = new Map();
+        const previous = this.keyLocks.get(key) || Promise.resolve();
+        const run = previous.catch(() => {}).then(fn);
+        const tail = run.catch(() => {});
+        this.keyLocks.set(key, tail);
+        tail.then(() => { if (this.keyLocks.get(key) === tail) this.keyLocks.delete(key); });
+        return run;
+    }
+
+    // Store a newer token for a task's owner so a later cancel can use it. The
+    // caller has already authorized the request and had Tapis accept the token
+    // (`identity` is a verified identity); it must be the same user as the job
+    // owner, and only a token that outlives the stored one replaces it. The
+    // comparison and the write happen under a per-task lock.
+    async refreshOwnerToken(taskId, token, identity) {
+        if (!taskId || !token || !isVerifiedIdentity(identity)) return false;
+        return this.withKeyLock(`token:${taskId}`, () => {
+            const holders = new Set();
+            const pending = this.findPendingTask(taskId);
+            if (pending) holders.add(pending);
+            const records = this.registry ? this.registry.forTask(taskId) : [];
+            for (const record of records) {
+                const active = record.tapisJobId && this.activeJobs.get(record.tapisJobId);
+                if (active) holders.add(active);
+                const waiting = record.tapisJobId && this.findPendingTask(record.tapisJobId);
+                if (waiting) holders.add(waiting);
+            }
+            let adopted = false;
+            for (const holder of holders) {
+                if (!sameUser(holder, identity)) continue;
+                const stored = extractUserFromToken(holder.token);
+                if (holder.token && stored && stored.expiresAt && stored.expiresAt >= identity.expiresAt) continue;
+                holder.token = token;
+                adopted = true;
+            }
+            if (adopted) {
+                for (const record of records) {
+                    if (record.tapisJobId && this.activeJobs.has(record.tapisJobId)) {
+                        this.recordUpsert({ jobName: record.jobName, bearerExpiresAt: identity.expiresAt, unauthorizedCount: 0 });
+                    }
+                }
+            }
+            return adopted;
+        });
+    }
+
     // Single place that gives up on a job ClusterODX cannot cancel itself. Emits
     // the operator line once, with everything needed to cancel it by hand.
     markUnreachable(identifier, reason, { dryRun = false } = {}) {
@@ -1399,6 +1447,7 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
             state: STATES.SUBMITTING,
             owner: identity ? identity.username : null,
             ownerTenant: identity ? identity.tenantId : null,
+            ownerVerified: false, // set once Tapis has accepted the submit
             bearerExpiresAt: identity ? identity.expiresAt : null,
             imagesCount,
             queue: job.execSystemLogicalQueue,
@@ -1481,6 +1530,7 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
             state: STATES.SUBMITTING,
             owner: identity ? identity.username : null,
             ownerTenant: identity ? identity.tenantId : null,
+            ownerVerified: false, // set once Tapis has accepted the submit
             bearerExpiresAt: identity ? identity.expiresAt : null,
             imagesCount,
             taskOptions: tapisTaskOptions.stripTapisOptions(taskOptions),
@@ -1493,6 +1543,15 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
             checkpointResume: true, resumeOf: resume.resumeOf, newUuid: resume.newUuid, class: resume.class, stage: resume.stage
         } : {}));
         const submission = await this.submitJobWithoutData(token, hostname, imagesCount, taskOptions, status, extraEnvVariables);
+        // Tapis accepted the job for this token's user: from here on the task belongs to them.
+        if (identity) {
+            this.recordUpsert({
+                jobName: hostname,
+                ownerUsername: identity.username,
+                ownerTenant: identity.tenantId,
+                ownerVerified: true
+            });
+        }
         if (status && status.aborted) {
             const cancelled = await this.cancelJob(token, submission.primaryJobId);
             if (isTerminalOutcome(cancelled)) {
@@ -1585,35 +1644,63 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         return pending;
     }
 
-    async cancelPendingTask(identifier, reason = 'cancelled') {
+    // `options.token` is a request token the caller has already had Tapis accept
+    // for the task's owner. It serves this one cancel and is never stored.
+    // Resolves to { found, confirmed }: `found` is true when a pending task was
+    // cancelled here, `confirmed` is false while the Tapis job may still run.
+    async cancelPending(identifier, reason = 'cancelled', options = {}) {
         const pending = this.findPendingTask(identifier);
-        if (!pending) return false;
+        if (!pending) return this.retryParkedCancel(identifier, options);
         // Consume first: once a cancel is requested the task must never be handed
         // to a worker, even if Tapis refuses or times out below.
         this.consumePendingTask(identifier);
-        if (!pending.token) {
+        const cancelToken = (options && options.token) || pending.token;
+        if (!cancelToken) {
             this.markUnreachable(pending.tapisJobId, 'cancel requested but no token in memory (submitted before a restart)');
-            return true;
+            return { found: true, confirmed: false };
         }
         this.recordState(pending.tapisJobId, STATES.CANCEL_REQUESTED, { cancelRequestedAt: Date.now() });
-        let cancelled = await this.cancelJob(pending.token, pending.tapisJobId);
+        let cancelled = await this.cancelJob(cancelToken, pending.tapisJobId);
         if (!isTerminalOutcome(cancelled)) {
             // A job that is already ending (a failed resume's worker exits by itself) can
             // refuse the cancel; if Tapis says it is terminal there is nothing to retry.
-            const job = await this.getJob(pending.token, pending.tapisJobId).catch(() => null);
+            const job = await this.getJob(cancelToken, pending.tapisJobId).catch(() => null);
             if (job && TERMINAL_STATUSES.has(String(job.status || '').toUpperCase())) cancelled = { outcome: 'cancelled' };
         }
         if (isTerminalOutcome(cancelled)) {
             this.activeJobs.delete(pending.tapisJobId);
             this.recordState(pending.tapisJobId, STATES.DONE, { doneReason: reason });
-        } else {
-            this.parkCancelFailed(pending.tapisJobId, pending.token, cancelled, { jobId: pending.jobId, taskId: pending.taskId });
+            return { found: true, confirmed: true };
         }
-        return true;
+        this.parkCancelFailed(pending.tapisJobId, cancelToken, cancelled, { jobId: pending.jobId, taskId: pending.taskId });
+        return { found: true, confirmed: false };
     }
 
-    async destroyMachine(identifier) {
-        return this.cancelPendingTask(identifier);
+    // A second cancel of a job whose first cancel was not confirmed tries again,
+    // with the request token or the one held for the job.
+    async retryParkedCancel(identifier, options = {}) {
+        const record = this.registry && this.registry.get(identifier);
+        const open = [STATES.CANCEL_REQUESTED, STATES.CANCEL_FAILED, STATES.UNREACHABLE];
+        if (!record || !record.tapisJobId || !open.includes(record.state)) return { found: false, confirmed: true };
+        const held = this.activeJobs.get(record.tapisJobId);
+        const token = (options && options.token) || (held && held.token) || null;
+        if (!token) return { found: false, confirmed: false };
+        const cancelled = await this.cancelJob(token, record.tapisJobId);
+        if (isTerminalOutcome(cancelled)) {
+            this.activeJobs.delete(record.tapisJobId);
+            this.recordState(record.tapisJobId, STATES.DONE, { doneReason: 'cancelled' });
+            return { found: false, confirmed: true };
+        }
+        this.parkCancelFailed(record.tapisJobId, token, cancelled);
+        return { found: false, confirmed: false };
+    }
+
+    async cancelPendingTask(identifier, reason = 'cancelled', options = {}) {
+        return (await this.cancelPending(identifier, reason, options)).found;
+    }
+
+    async destroyMachine(identifier, options = {}) {
+        return this.cancelPending(identifier, 'cancelled', options);
     }
 
     async destroyNode(node) {

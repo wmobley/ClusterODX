@@ -11,6 +11,7 @@
     "admin-web-allowed-users": "",
     "admin-task-stale-hours": 6,
     "cloud-provider": "local",
+    "service-secrets": [],
     "downloads-from-s3": "",
     "splitmerge": true,
     "public-address": "",

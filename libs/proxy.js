@@ -38,6 +38,8 @@ const odmOptions = require('./odmOptions');
 const asrProvider = require('./asrProvider');
 const floodMonitor = require('./floodMonitor');
 const concurrencyMonitor = require('./concurrencyMonitor');
+const serviceCredential = require('./serviceCredential');
+const createTaskAuth = require('./taskAuth');
 const AWS = require('aws-sdk');
 
 module.exports = {
@@ -61,6 +63,12 @@ module.exports = {
         // Allow index, .css and .js files to be retrieved from nodes
         // without authentication
         const publicPath = (p) => {
+            // Task data is never served by extension: normalise the path first so
+            // encoded or doubled separators are read the same as the plain path.
+            let normalized = p;
+            try{ normalized = decodeURIComponent(p); }catch(_e){ /* use the raw path */ }
+            normalized = path.posix.normalize(normalized);
+            if (normalized === '/task' || normalized.indexOf('/task/') === 0) return false;
             for (let ext of [".css", ".js", ".woff", ".ttf", ".ico"]){
                 if (p.substr(-ext.length) === ext){
                     return true;
@@ -79,6 +87,28 @@ module.exports = {
 
         // JSON helper for responses
         const json = utils.json;
+
+        // ---- Task authorization (cloud provider `tapis`) ---------------------------
+        // When the cloud provider verifies tokens, task routes accept the task owner
+        // (a Tapis-accepted token of the user who submitted it) or, on the routes
+        // that allow it, the service credential. Other providers keep their own
+        // validation and the routes behave as before.
+        const taskAuth = createTaskAuth({ asrProvider });
+        const TASK_PATH = /^\/task\/([\w\d]+\-[\w\d]+\-[\w\d]+\-[\w\d]+\-[\w\d]+)\/(.+)$/;
+        const REASON_STATUS = { auth_required: 401, token_invalid: 401, token_expired: 401, auth_unavailable: 503 };
+
+        const deny = (res, status, error) => {
+            res.writeHead(status, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error }));
+        };
+
+        // Routes that accept the service credential in place of a user token.
+        const acceptsServiceCredential = (method, pathname) =>
+            (method === 'POST' && ['/task/cancel', '/task/remove', '/task/restart'].indexOf(pathname) !== -1) ||
+            ((method === 'GET' || method === 'HEAD') && TASK_PATH.test(pathname));
+
+        const storedOwnerToken = async (taskId) =>
+            (await routetable.lookupToken(taskId)) || (await tasktable.lookupToken(taskId)) || null;
 
         const forwardToReferenceNode = (req, res) => {
             const referenceNode = nodes.referenceNode();
@@ -217,6 +247,17 @@ module.exports = {
             return result;
         };
 
+        {
+            const asr = asrProvider.get();
+            if (asr && typeof asr.getDriverName === 'function' && asr.getDriverName() === 'tapis' && !(cloudProvider && cloudProvider.verifiesTokens)){
+                logger.warn("The Tapis ASR provider is active but cloud-provider is not 'tapis': task routes do not verify request tokens. See docs/tapis.md.");
+            }
+        }
+
+        if (cloudProvider && cloudProvider.verifiesTokens && serviceCredential.configuredValues(config).length === 0){
+            logger.warn("cloud-provider is 'tapis' but service-secrets is empty or missing: the service credential is disabled. See docs/tapis.md.");
+        }
+
         const proxy = new HttpProxy();
         const optionsCache = new ValueCache({expires: 60 * 60 * 1000});
         const pathHandlers = {
@@ -293,6 +334,9 @@ module.exports = {
             try{
                 const urlParts = url.parse(req.url, true);
                 const { query, pathname } = urlParts;
+                // The service header is read and removed first, for every path, so it is
+                // never forwarded to a worker or seen by a later handler.
+                const viaService = serviceCredential.consume(req, serviceCredential.configuredValues(config));
                 // Own auth and routes: NodeSplat is never inserted into generic nodes.
                 // Keep bearer credentials out of legacy URL/access-log handling.
                 if (await splatTasks.handle(req, res)) return;
@@ -349,14 +393,87 @@ module.exports = {
                     return;
                 }
 
-                // Validate user token
-                const { valid, limits } = await cloudProvider.validate(query.token);
-                if (!valid || query._debugUnauthorized){
-                    // json(res, {error: "Invalid authentication token"});
-                    res.writeHead(401, "unauthorized");
-                    res.end();
-                    return;
+                // Validate the caller. With a verifying cloud provider this yields a
+                // principal: the service credential (on routes that accept it) or a
+                // user with a verified identity.
+                const enforced = cloudProvider.verifiesTokens === true;
+                let principal;
+                if (!enforced){
+                    const { valid, limits } = await cloudProvider.validate(query.token);
+                    if (!valid || query._debugUnauthorized){
+                        // json(res, {error: "Invalid authentication token"});
+                        res.writeHead(401, "unauthorized");
+                        res.end();
+                        return;
+                    }
+                    principal = { type: 'legacy', token: query.token, limits };
+                }else if (pathname === '/info' || pathname === '/options'){
+                    // Node-level answers stay anonymous; a token only adds the user's limits.
+                    principal = { type: 'anonymous', token: undefined, limits: {} };
+                    if (query.token){
+                        const checked = await cloudProvider.validate(query.token);
+                        if (checked.valid) principal = { type: 'user', token: query.token, identity: checked.identity, limits: checked.limits || {} };
+                    }
+                }else if (viaService && acceptsServiceCredential(req.method, pathname)){
+                    principal = { type: 'service', limits: {} };
+                }else{
+                    const checked = await cloudProvider.validate(query.token);
+                    if (!checked.valid || query._debugUnauthorized){
+                        deny(res, REASON_STATUS[checked.reason] || 401, checked.reason || 'token_invalid');
+                        return;
+                    }
+                    principal = { type: 'user', token: query.token, identity: checked.identity, limits: checked.limits || {} };
                 }
+                const limits = principal.limits;
+
+                // The gate in front of every task-scoped route. Resolves true when the
+                // caller may act on the task; otherwise the response has been sent.
+                // A user request that passes also hands the provider its token, which
+                // replaces the stored one only if it is for the same user and lasts longer.
+                const gate = async (taskId, { service = false } = {}) => {
+                    if (principal.type === 'legacy') return true;
+                    const decision = taskAuth.authorizeTask(taskId, principal, { service });
+                    if (!decision.ok){
+                        deny(res, decision.status, decision.error);
+                        return false;
+                    }
+                    if (decision.adopt){
+                        const provider = asrProvider.get();
+                        if (provider && typeof provider.refreshOwnerToken === 'function'){
+                            try{
+                                await provider.refreshOwnerToken(taskId, principal.token, principal.identity);
+                            }catch(e){
+                                logger.warn(`Could not refresh the stored token for task ${taskId}: ${e.message}`);
+                            }
+                        }
+                    }
+                    return true;
+                };
+
+                // A token Tapis accepted for the task's owner may serve one Tapis call (a
+                // cancel); it is used for that call only and never stored.
+                const requestTokenForTapis = async (taskId) => {
+                    if (principal.type === 'user') return principal.token;
+                    if (principal.type === 'service' && query.token){
+                        const checked = await cloudProvider.validate(query.token);
+                        if (checked.valid && taskAuth.ownedBy(checked.identity)(taskId)) return query.token;
+                    }
+                    return null;
+                };
+
+                // A set-uuid header may not name a task that already belongs to someone else.
+                const uuidClaimable = (identity) => {
+                    if (enforced && !taskAuth.hasPlaceholderRoom()){
+                        deny(res, 503, 'busy');
+                        return false;
+                    }
+                    const requested = req.headers['set-uuid'];
+                    if (enforced && requested && taskAuth.isClaimedByOther(requested, identity)){
+                        json(res, { error: `Invalid set-uuid: ${requested}` });
+                        return false;
+                    }
+                    return true;
+                };
 
                 if (directPath(pathname)){
                     forwardToReferenceNode(req, res);
@@ -364,11 +481,12 @@ module.exports = {
                 }
 
                 if (pathHandlers[pathname]){
-                    (pathHandlers[pathname])(req, res, { token: query.token, limits });
+                    (pathHandlers[pathname])(req, res, { token: principal.token, limits });
                     return;
                 }
 
                 if (req.method === 'POST' && pathname === '/task/new/init'){
+                    if (!uuidClaimable(principal.identity)) return;
                     let ctx = null;
                     try{
                         ctx = await taskNew.createContext(req, res);
@@ -378,6 +496,7 @@ module.exports = {
                     }
 
                     const { uuid, tmpPath, die } = ctx;
+                    taskAuth.recordPlaceholderOwner(uuid, principal.identity);
 
                     taskNew.formDataParser(req, async function(params){
                         const { options } = params;
@@ -434,6 +553,7 @@ module.exports = {
                     });
 
                     const taskId = taskNew.getTaskIdFromPath(pathname);
+                    if (taskId && !(await gate(taskId))) return;
                     if (taskId){
                         const saveFilesToDir = path.join('tmp', taskId);
                         async.series([
@@ -476,6 +596,7 @@ module.exports = {
                     }else json(res, { error: `No uuid found in ${pathname}`});
                 }else if (req.method === 'POST' && pathname.indexOf('/task/new/commit') === 0){
                     const taskId = taskNew.getTaskIdFromPath(pathname);
+                    if (taskId && !(await gate(taskId))) return;
                     if (taskId){
                         const tmpPath = path.join('tmp', taskId);
                         const bodyFile = path.join(tmpPath, 'body.json');
@@ -536,6 +657,7 @@ module.exports = {
                         });
                     }else json(res, { error: `No uuid found in ${pathname}`});
                 }else if (req.method === 'POST' && pathname === '/task/new') {
+                    if (!uuidClaimable(principal.identity)) return;
                     let ctx = null;
                     try{
                         ctx = await taskNew.createContext(req, res);
@@ -545,6 +667,7 @@ module.exports = {
                     }
 
                     const { uuid, tmpPath, die } = ctx;
+                    taskAuth.recordPlaceholderOwner(uuid, principal.identity);
 
                     taskNew.formDataParser(req, async function(params) {
                         if (params.error){
@@ -592,13 +715,14 @@ module.exports = {
                         res.end(JSON.stringify({ error: 'Invalid task control request body' }));
                         return;
                     }
+                    if (typeof taskId === 'string' && taskId && !(await gate(taskId, { service: pathname !== '/task/resume' }))) return;
                     if (typeof taskId === 'string' && taskId && pathname === '/task/resume'){
                         // POST /task/resume {uuid, options, newVersion, resumeClass?}: re-run a
                         // finished task from its checkpoint, in place or as a new version.
                         const provider = resumeProvider();
                         if (!provider){
                             json(res, { error: 'Checkpoint resume is not enabled (disabled)' });
-                        }else if (!(await ownsTask(taskId, query.token))){
+                        }else if (!enforced && !(await ownsTask(taskId, query.token))){
                             json(res, { error: `Invalid route for taskId ${taskId}, no task found for this token (not_owner).` });
                         }else if (await routetable.lookupNode(taskId)){
                             json(res, { error: `Task ${taskId} is still active on a worker; resume it after it has finished (task_active).` });
@@ -620,7 +744,7 @@ module.exports = {
                             }
                         }
                     }else if (typeof taskId === 'string' && taskId){
-                        concurrencyMonitor.decreaseCount(query.token);
+                        concurrencyMonitor.decreaseCount(principal.type === 'service' ? await storedOwnerToken(taskId) : query.token);
 
                         let node = await routetable.lookupNode(taskId);
                         if (node){
@@ -634,7 +758,15 @@ module.exports = {
                             if (taskTableEntry && taskTableEntry.taskInfo){
                                 if (pathname === '/task/cancel' || pathname === '/task/remove'){
                                     if (taskTableEntry.abort){
-                                        taskTableEntry.abort();
+                                        // A cancel is reported done only once Tapis has accepted it (or
+                                        // there was nothing to cancel); otherwise the task is kept so the
+                                        // caller can try again.
+                                        const outcome = await taskTableEntry.abort({ token: await requestTokenForTapis(taskId) });
+                                        if (outcome && outcome.confirmed === false){
+                                            logger.warn(`Task ${taskId}: cancel via ${pathname} not confirmed`);
+                                            json(res, { success: false, error: 'cancel_not_confirmed' });
+                                            return;
+                                        }
                                         taskTableEntry.abort = null;
                                         logger.info(`Task ${taskId} aborted via ${pathname}`);
                                     }
@@ -647,7 +779,9 @@ module.exports = {
 
                                     if (pathname === '/task/cancel'){
                                         taskTableEntry.taskInfo.status.code = statusCodes.CANCELED;
-                                        await tasktable.add(taskId, taskTableEntry, query.token);
+                                        // Only the owner's own token may replace the stored one.
+                                        await tasktable.add(taskId, taskTableEntry,
+                                            principal.type === 'service' ? await storedOwnerToken(taskId) : query.token);
                                     }
 
                                     json(res, { success: true });
@@ -656,7 +790,8 @@ module.exports = {
                                     // resuming in place; anything else keeps the legacy answer.
                                     const provider = resumeProvider();
                                     let resumed = false;
-                                    if (provider && await ownsTask(taskId, query.token)){
+                                    // Starting a Tapis job needs the user's own token, never the service credential.
+                                    if (provider && principal.type !== 'service' && (enforced || await ownsTask(taskId, query.token))){
                                         const answer = await provider.lookupResume(taskId, query.token);
                                         if (answer.resumable){
                                             try{
@@ -681,12 +816,15 @@ module.exports = {
                     }
                 }else if (req.method === 'GET' && pathname === '/task/list') {
                     const taskIds = {};
-                    const taskTableEntries = await tasktable.findByToken(query.token);
+                    // With verified identities the list is the tasks the user owns, however
+                    // many tokens they have used; otherwise it is the tasks stored under the token.
+                    const owned = enforced ? taskAuth.ownedBy(principal.identity) : null;
+                    const taskTableEntries = enforced ? await tasktable.findWhere(owned) : await tasktable.findByToken(query.token);
                     for (let taskId in taskTableEntries){
                         taskIds[taskId] = true;
                     }
 
-                    const routeTableEntries = await routetable.findByToken(query.token, true);
+                    const routeTableEntries = enforced ? await routetable.findWhere(owned, true) : await routetable.findByToken(query.token, true);
                     for (let taskId in routeTableEntries){
                         taskIds[taskId] = true;
                     }
@@ -698,17 +836,19 @@ module.exports = {
                     if (matches && matches[1]){
                         const taskId = matches[1];
                         const action = matches[2];
+                        if (!(await gate(taskId, { service: true }))) return;
 
                         // GET: /task/<uuid>/resume — can this finished task be re-run from its
                         // checkpoint? Only the token that owns the task may ask.
                         if (req.method === 'GET' && action === 'resume'){
-                            if (!(await ownsTask(taskId, query.token))){
+                            if (!enforced && !(await ownsTask(taskId, query.token))){
                                 json(res, { error: `Invalid route for taskId ${taskId}:${action}, no task found for this token.` });
                                 return;
                             }
                             const provider = asrProvider.get();
+                            const resumeToken = principal.type === 'service' ? await storedOwnerToken(taskId) : query.token;
                             json(res, provider && typeof provider.lookupResume === 'function'
-                                ? await provider.lookupResume(taskId, query.token)
+                                ? await provider.lookupResume(taskId, resumeToken)
                                 : { resumable: false, reason: 'not_tapis', expiresAt: null, engineVersion: null, stagesCompleted: [],
                                     checkpointBytes: null, split: false, resumableClasses: [], schemaVersion: null });
                             return;
@@ -721,7 +861,7 @@ module.exports = {
                         if (req.method === 'GET' && action === 'tapis'){
                             const taskEntry = await tasktable.lookup(taskId);
                             const ownerToken = (await routetable.lookupToken(taskId)) || (taskEntry && taskEntry.token) || null;
-                            if (!ownerToken || ownerToken !== query.token){
+                            if (!enforced && (!ownerToken || ownerToken !== query.token)){
                                 json(res, { error: `Invalid route for taskId ${taskId}:${action}, no task found for this token.` });
                                 return;
                             }

@@ -104,9 +104,14 @@ module.exports = {
     },
 
     findByToken: async function(token){
+        return this.findWhere(taskId => tasks[taskId].token === token);
+    },
+
+    // Entries whose task id satisfies `predicate`.
+    findWhere: async function(predicate){
         const result = {};
         for (let taskId in tasks){
-            if (tasks[taskId].token === token){
+            if (predicate(taskId)){
                 result[taskId] = tasks[taskId].obj;
             }
         }
