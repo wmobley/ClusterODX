@@ -83,7 +83,7 @@ const post = (port, action, body, contentType, token = 'owner-token') => new Pro
 
         seed();
         let result = await post(port, 'cancel', JSON.stringify({ uuid: UUID }), 'application/json; charset=utf-8');
-        assert.deepStrictEqual(result, { status: 200, body: { success: true } });
+        assert.deepStrictEqual(result, { status: 200, body: { success: true, cancel: 'confirmed' } });
         assert.strictEqual(aborts, 1);
         assert.strictEqual(pending.get(UUID).taskInfo.status.code, statusCodes.CANCELED);
         assert.deepStrictEqual(cleanups, [`tmp/${UUID}`]);

@@ -509,7 +509,7 @@ const refusedByGate = result => (result.status === 401 || result.status === 404 
         assert.strictEqual(statusOfPending(), statusCodes.RUNNING);
         assert.ok(tasks.has(T_PENDING), 'the task is kept');
         result = await cancel({ service: SERVICE_CURRENT, token: alice2 });
-        assert.deepStrictEqual(result.body, { success: true }, 'a later cancel with an accepted owner token is confirmed');
+        assert.deepStrictEqual(result.body, { success: true, cancel: 'confirmed' }, 'a later cancel with an accepted owner token is confirmed');
         assert.strictEqual(statusOfPending(), statusCodes.CANCELED);
 
         openRecord();

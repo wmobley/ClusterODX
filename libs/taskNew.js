@@ -631,6 +631,9 @@ module.exports = {
                     if (node) nodes.add(node);
                     if (!node && tapisAutoscale) return;
                 }catch(e){
+                    // The job was cancelled because the task was cancelled; the cancel
+                    // owns the task's final status.
+                    if (status.aborted && e.message === 'Aborted') return;
                     const err = new Error("No nodes available (attempted to autoscale but failed). Try again later.");
                     logger.warn(`Cannot create node via autoscaling: ${e.message}`);
                     handleError(err);

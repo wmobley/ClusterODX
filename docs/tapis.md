@@ -514,6 +514,47 @@ A WebODM `/task/cancel` first removes the pending task so it can never be handed
 to a late worker, then cancels the Tapis job. A failed cancel is parked and
 retried by the vacuum while the user's token is still valid in memory.
 
+### Task status and cancel answers
+
+`GET /task/<uuid>/info` (task not yet on a worker) and `GET /task/<uuid>/tapis`
+carry the last Tapis status the vacuum read for the task's job:
+
+| Field | Meaning |
+|---|---|
+| `tapisStatus` | Tapis job status as last read (`QUEUED`, `RUNNING`, ...), `null` before the first read, or `"UNCONFIRMED"` when the submit call got no answer and the job is not known yet |
+| `tapisStatusAt` | Epoch milliseconds of that read (for `UNCONFIRMED`, of the failed submit), or `null` |
+
+`/tapis` keeps `state` as the job registry state. `/info` also carries `cancel`
+(`requested`, `confirmed` or `failed`) and, for `failed` or a request waiting on a
+submission, `cancelReason`, once a cancel was asked for.
+
+`POST /task/cancel` for a task without a worker always answers HTTP 200:
+
+| Situation | Body |
+|---|---|
+| Tapis confirmed the job is gone (the task becomes `CANCELED`; also the answer to any later cancel) | `{"success": true, "cancel": "confirmed"}` |
+| Sent, not confirmed yet, or waiting for a submission whose job is not known | `{"success": false, "cancel": "requested"}` |
+| The attempt failed | `{"success": false, "cancel": "failed", "reason": "..."}` |
+| No usable token | `{"success": false, "error": "cancel_not_confirmed"}` |
+
+The task directory is removed and the task marked `CANCELED` only on
+`confirmed`. A repeated cancel does not call Tapis again while an attempt is
+running or was sent less than `tapis.cancelReissueSeconds` ago (a different
+credential is sent at once). Confirmation follows `libs/tapisCancel.js`.
+
+### Unconfirmed submissions
+
+When `POST /v3/jobs/submit` times out, gets no response or a 5xx, and the name
+lookup does not find the job, the registry record stays `submitting` without a
+job id. Each vacuum sweep repeats the lookup (also when the first lookup was
+skipped at `tapis.maxReconcileConcurrency`) until the job is found or the record is
+closed as "never confirmed". A found job is adopted when its task is still
+queued or running, and cancelled through the Tapis API otherwise. While the
+submission is unconfirmed, `/info` reports `tapisStatus: "UNCONFIRMED"` and
+`/task/restart` and `/task/resume` answer an error ending `(submission_unconfirmed)`.
+With `worker.cancelUnknownJobs: true` a worker registering for such a job
+cancels it at registration.
+
 ### Job registry
 
 `data/tapis-jobs.json` records every job ClusterODX asked Tapis for, written
@@ -629,6 +670,8 @@ All under the private Tapis ASR configuration file.
 | `tapis.submitReconcileSeconds` | `120` | How long to look a timed-out submission up by name |
 | `tapis.reconcilePollMs` | `10000` | First poll interval (grows 1.5× to 30 s) |
 | `tapis.maxReconcileConcurrency` | `5` | Concurrent name lookups allowed |
+| `tapis.cancelReissueSeconds` | `30` | Minimum time before a task's cancel is sent to Tapis again |
+| `tapis.cancelWaitSeconds` | `5` | How long a cancel request waits for Tapis before answering `requested` |
 | `tapis.registryPath` | `data/tapis-jobs.json` | Job registry file |
 | `tapis.vacuumIntervalSeconds` | `120` | Sweep interval; `0` disables the timer |
 | `tapis.vacuumDryRun` | `false` | Log intended actions only |

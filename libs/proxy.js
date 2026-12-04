@@ -39,6 +39,7 @@ const asrProvider = require('./asrProvider');
 const floodMonitor = require('./floodMonitor');
 const concurrencyMonitor = require('./concurrencyMonitor');
 const serviceCredential = require('./serviceCredential');
+const taskCancel = require('./taskCancel');
 const createTaskAuth = require('./taskAuth');
 const AWS = require('aws-sdk');
 
@@ -109,6 +110,27 @@ module.exports = {
 
         const storedOwnerToken = async (taskId) =>
             (await routetable.lookupToken(taskId)) || (await tasktable.lookupToken(taskId)) || null;
+
+        // The Tapis provider's view of a task: whether a submission is unconfirmed and
+        // the last Tapis status read for it. Null for other providers.
+        const tapisProvider = () => {
+            const provider = asrProvider.get();
+            return provider && typeof provider.taskStatusFields === 'function' ? provider : null;
+        };
+
+        // How often one task's cancel may be sent again, and how long a cancel request
+        // waits for Tapis before it is answered as "requested".
+        const cancelTiming = () => {
+            const provider = asrProvider.get();
+            const seconds = (key, fallback) => {
+                const value = provider && typeof provider.getConfig === 'function' ? Number(provider.getConfig(key, fallback)) : fallback;
+                return (Number.isFinite(value) && value >= 0 ? value : fallback) * 1000;
+            };
+            return { reissueMs: seconds('tapis.cancelReissueSeconds', taskCancel.DEFAULT_REISSUE_MS / 1000), waitMs: seconds('tapis.cancelWaitSeconds', taskCancel.DEFAULT_WAIT_MS / 1000) };
+        };
+
+        const unconfirmedMessage = taskId =>
+            `Task ${taskId} has a Tapis submission that is not confirmed yet; it cannot be started again until Tapis confirms or the submission is closed (submission_unconfirmed).`;
 
         const forwardToReferenceNode = (req, res) => {
             const referenceNode = nodes.referenceNode();
@@ -726,6 +748,8 @@ module.exports = {
                             json(res, { error: `Invalid route for taskId ${taskId}, no task found for this token (not_owner).` });
                         }else if (await routetable.lookupNode(taskId)){
                             json(res, { error: `Task ${taskId} is still active on a worker; resume it after it has finished (task_active).` });
+                        }else if (provider.hasUnconfirmedSubmission && provider.hasUnconfirmedSubmission(taskId)){
+                            json(res, { error: unconfirmedMessage(taskId) });
                         }else if (await maxConcurrencyLimitReached(limits.maxConcurrentTasks, query.token)){
                             json(res, { error: 'Reached maximum number of concurrent tasks. Please wait until other tasks have finished (concurrency_limit).' });
                         }else{
@@ -757,34 +781,53 @@ module.exports = {
                             const taskTableEntry = await tasktable.lookup(taskId);
                             if (taskTableEntry && taskTableEntry.taskInfo){
                                 if (pathname === '/task/cancel' || pathname === '/task/remove'){
+                                    const isCancel = pathname === '/task/cancel';
+                                    // Only the owner's own token may replace the stored one.
+                                    const storeToken = principal.type === 'service' ? await storedOwnerToken(taskId) : query.token;
+                                    // Runs once Tapis has confirmed the job is gone (or there was
+                                    // nothing to cancel): only then is the task closed and its files removed.
+                                    const finish = async () => {
+                                        taskTableEntry.abort = null;
+                                        utils.rmdir(`tmp/${taskId}`);
+                                        if (!isCancel){
+                                            await tasktable.delete(taskId);
+                                        }else{
+                                            taskTableEntry.taskInfo.status.code = statusCodes.CANCELED;
+                                            await tasktable.add(taskId, taskTableEntry, storeToken);
+                                        }
+                                        logger.info(`Task ${taskId} aborted via ${pathname}`);
+                                    };
+
                                     if (taskTableEntry.abort){
-                                        // A cancel is reported done only once Tapis has accepted it (or
-                                        // there was nothing to cancel); otherwise the task is kept so the
-                                        // caller can try again.
-                                        const outcome = await taskTableEntry.abort({ token: await requestTokenForTapis(taskId) });
-                                        if (outcome && outcome.confirmed === false){
-                                            logger.warn(`Task ${taskId}: cancel via ${pathname} not confirmed`);
-                                            json(res, { success: false, error: 'cancel_not_confirmed' });
+                                        // Confirmed means Tapis accepted the cancel (or there was nothing to
+                                        // cancel). Until then the task is kept: a cancel that Tapis has not
+                                        // confirmed is answered "requested", a failed one "failed".
+                                        const requestToken = await requestTokenForTapis(taskId);
+                                        const view = await taskCancel.request(taskId, taskTableEntry, Object.assign({
+                                            run: () => taskTableEntry.abort({ token: requestToken }),
+                                            finalize: finish,
+                                            token: requestToken
+                                        }, cancelTiming()));
+                                        if (view.cancel === 'requested'){
+                                            json(res, { success: false, cancel: 'requested' });
                                             return;
                                         }
-                                        taskTableEntry.abort = null;
-                                        logger.info(`Task ${taskId} aborted via ${pathname}`);
+                                        if (view.cancel === 'failed'){
+                                            logger.warn(`Task ${taskId}: cancel via ${pathname} not confirmed (${view.reason})`);
+                                            // Without a usable token the answer is the plain "not confirmed".
+                                            json(res, ['no_token', 'unauthorized'].indexOf(view.reason) !== -1
+                                                ? { success: false, error: 'cancel_not_confirmed' }
+                                                : { success: false, cancel: 'failed', reason: view.reason });
+                                            return;
+                                        }
+                                    }else{
+                                        await finish();
                                     }
 
-                                    utils.rmdir(`tmp/${taskId}`);
-
-                                    if (pathname === '/task/remove'){
-                                        await tasktable.delete(taskId);
-                                    }
-
-                                    if (pathname === '/task/cancel'){
-                                        taskTableEntry.taskInfo.status.code = statusCodes.CANCELED;
-                                        // Only the owner's own token may replace the stored one.
-                                        await tasktable.add(taskId, taskTableEntry,
-                                            principal.type === 'service' ? await storedOwnerToken(taskId) : query.token);
-                                    }
-
-                                    json(res, { success: true });
+                                    json(res, isCancel ? { success: true, cancel: 'confirmed' } : { success: true });
+                                }else if (tapisProvider() && tapisProvider().hasUnconfirmedSubmission(taskId)){
+                                    // Starting again could create a second Tapis job.
+                                    json(res, { error: unconfirmedMessage(taskId) });
                                 }else{
                                     // A node-less task with a resumable checkpoint restarts by
                                     // resuming in place; anything else keeps the legacy answer.
@@ -870,7 +913,8 @@ module.exports = {
                             const record = registry ? registry.get(taskId) : null;
                             const liveNode = await routetable.lookupNode(taskId);
                             const liveJobId = liveNode && typeof liveNode.getTapisJobId === 'function' ? liveNode.getTapisJobId() : null;
-                            json(res, {
+                            const statusProvider = tapisProvider();
+                            json(res, Object.assign({
                                 uuid: taskId,
                                 tapisJobId: liveJobId || (record && record.tapisJobId) || null,
                                 jobName: (record && record.jobName) || null,
@@ -879,7 +923,7 @@ module.exports = {
                                 nodeCount: (record && record.nodeCount) || null,
                                 maxMinutes: (record && record.maxMinutes) || null,
                                 submittedAt: (record && record.submittedAt) || null
-                            });
+                            }, statusProvider ? statusProvider.statusFields(record) : {}));
                             return;
                         }
                         // Special case for /task/<uuid>/download/<asset> if 
@@ -973,6 +1017,17 @@ module.exports = {
                                             response.processingTime = (new Date().getTime()) - response.dateCreated;
                                         }else{
                                             response.processingTime = -1;
+                                        }
+                                    }
+
+                                    // Last Tapis status, and the state of a cancel that is under way.
+                                    const statusProvider = tapisProvider();
+                                    const cancelView = taskCancel.view(taskId, taskTableEntry);
+                                    if (statusProvider || cancelView){
+                                        response = Object.assign({}, response, statusProvider ? statusProvider.taskStatusFields(taskId) : {});
+                                        if (cancelView){
+                                            response.cancel = cancelView.cancel;
+                                            if (cancelView.reason) response.cancelReason = cancelView.reason;
                                         }
                                     }
 
