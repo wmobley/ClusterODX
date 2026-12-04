@@ -112,8 +112,32 @@ const basicAuth = `Basic ${Buffer.from('admin:test-password').toString('base64')
             headers: { authorization: 'Bearer invalid-token' }
         });
         assert.strictEqual(invalid.status, 401);
+
+        // An allow-listed admin reaches the node routes (an invalid hostname is the handler's 400).
+        const allowedWrite = await request(jwtPort, '/r/node/add', {
+            method: 'POST',
+            headers: { authorization: jwtAuth },
+            body: { hostname: 'bad host', port: 1 }
+        });
+        assert.strictEqual(allowedWrite.status, 400);
     } finally {
         await new Promise(resolve => jwtServer.close(resolve));
+    }
+
+    // Without an admin allow-list any valid Tapis user can sign in, but node and splat
+    // changes stay closed.
+    const openJwtServer = await adminweb.create({ port: 0, useTapisJwt: true, tapisProvider: jwtProvider });
+    try {
+        const openPort = openJwtServer.address().port;
+        for (const [method, path] of [['POST', '/r/node/add'], ['POST', '/r/node/lock'],
+            ['POST', '/r/node/unlock'], ['DELETE', '/r/node'], ['DELETE', '/r/splat']]) {
+            const response = await request(openPort, path, {
+                method, headers: { authorization: jwtAuth }, body: { number: 1 }
+            });
+            assert.strictEqual(response.status, 403, `${method} ${path}`);
+        }
+    } finally {
+        await new Promise(resolve => openJwtServer.close(resolve));
     }
 
     const unconfigured = await adminweb.create({port: 0});

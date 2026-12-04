@@ -823,7 +823,7 @@ module.exports = {
       res.json(splatTasks ? splatTasks.adminList() : []);
     });
 
-    app.delete("/r/splat", async (req, res) => {
+    app.delete("/r/splat", requireAdminWrite, async (req, res) => {
       const splatTasks = require("./libs/splatInstance").instance;
       if (!splatTasks || !splatTasks.store) return res.status(404).json({ error: "NodeSplat is not enabled" });
       try {
@@ -879,7 +879,7 @@ module.exports = {
       return res.json({ url });
     });
 
-    app.delete("/r/node", async (req, res) => {
+    app.delete("/r/node", requireAdminWrite, async (req, res) => {
       const { number } = req.body;
       if (number) {
         const isSuccess = await netutils.removeAndCleanupNode(nodes.nth(number), asrProvider.get());
@@ -889,7 +889,7 @@ module.exports = {
       }
     });
 
-    app.post("/r/node/unlock", (req, res) => {
+    app.post("/r/node/unlock", requireAdminWrite, (req, res) => {
       const { number } = req.body;
       if (number) {
         const isSuccess = nodes.unlock(nodes.nth(number));
@@ -899,7 +899,7 @@ module.exports = {
       }
     });
 
-    app.post("/r/node/lock", (req, res) => {
+    app.post("/r/node/lock", requireAdminWrite, (req, res) => {
       const { number } = req.body;
       if (number) {
         const isSuccess = nodes.lock(nodes.nth(number));
@@ -909,7 +909,7 @@ module.exports = {
       }
     });
 
-    app.post("/r/node/add", (req, res) => {
+    app.post("/r/node/add", requireAdminWrite, (req, res) => {
       const hostname = typeof req.body.hostname === "string" ? req.body.hostname.trim() : "";
       const port = ["string", "number"].includes(typeof req.body.port) ? Number(req.body.port) : NaN;
       const { token } = req.body;

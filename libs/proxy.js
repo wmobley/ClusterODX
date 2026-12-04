@@ -305,6 +305,15 @@ module.exports = {
                 accessLog(req.socket.remoteAddress, req.url);
 
                 if (req.method === 'POST' && pathname === '/commit'){
+                    // Tapis workers report through the /webhook routes and never call
+                    // /commit, so with the Tapis provider the route is not served.
+                    const asr = asrProvider.get();
+                    if (asr && typeof asr.getDriverName === 'function' && asr.getDriverName() === 'tapis'){
+                        res.writeHead(404, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ error: 'Not found' }));
+                        return;
+                    }
+
                     const body = await getReqBody(req);
                     try{
                         const taskInfo = JSON.parse(body);

@@ -4,13 +4,15 @@ const fs = require('fs');
 const adminweb = require('../adminweb');
 const nodes = require('../libs/nodes');
 
-const request = (port, body, authenticated = true) => new Promise((resolve, reject) => {
+// Browsers send Sec-Fetch-Site: same-origin for the admin page's own requests.
+const request = (port, body, authenticated = true, sameOrigin = true) => new Promise((resolve, reject) => {
     const data = JSON.stringify(body);
     const req = http.request({
         hostname: '127.0.0.1', port, path: '/r/node/add', method: 'POST',
         headers: {
             'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data),
-            ...(authenticated ? { Authorization: `Basic ${Buffer.from('admin:test-password').toString('base64')}` } : {})
+            ...(authenticated ? { Authorization: `Basic ${Buffer.from('admin:test-password').toString('base64')}` } : {}),
+            ...(sameOrigin ? { 'Sec-Fetch-Site': 'same-origin' } : {})
         }
     }, res => {
         let text = '';
@@ -55,6 +57,9 @@ async function testApi() {
         assert.strictEqual(calls.length, 0, 'invalid endpoints must not reach node storage');
         const unauthenticated = await request(port, payload, false);
         assert.strictEqual(unauthenticated.status, 401);
+        assert.strictEqual(calls.length, 0);
+        const noSameOriginSignal = await request(port, payload, true, false);
+        assert.strictEqual(noSameOriginSignal.status, 403);
         assert.strictEqual(calls.length, 0);
         for (const hostname of [' ls6.tacc.utexas.edu ', '127.0.0.1', '::1']) {
             const result = await request(port, { ...payload, hostname, port: '60191' });
