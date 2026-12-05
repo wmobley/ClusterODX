@@ -7,6 +7,7 @@ const path = require('path');
 const logger = require('../libs/logger');
 const TapisProvider = require('../libs/asr-providers/tapis');
 const TapisJobRegistry = require('../libs/tapisJobRegistry');
+const statusCodes = require('../libs/statusCodes');
 
 const { STATES } = TapisJobRegistry;
 const HOUR = 3600 * 1000;
@@ -161,10 +162,13 @@ const makeProvider = async (extra = {}) => {
             const MIN = 60 * 1000;
             const list = [];
             const routesRemoved = [];
+            const sweepRoutes = new Map(); // node tapisJobId -> { taskId: route }
+            const table = new Map(); // taskId -> { obj, token }, as tasktable keeps it
             const sweepDeps = {
                 now: () => clock,
                 nodes: { find: fn => list.find(fn), filter: fn => list.filter(fn), remove: n => { list.splice(list.indexOf(n), 1); } },
-                routetable: { findByNode: async () => ({}), removeByNode: async n => { routesRemoved.push(n.tapisJobId); } },
+                routetable: { findByNode: async n => sweepRoutes.get(n.tapisJobId) || {}, removeByNode: async n => { routesRemoved.push(n.tapisJobId); sweepRoutes.delete(n.tapisJobId); } },
+                tasktable: { lookup: async id => (table.get(id) || {}).obj || null, add: async (id, obj, tok) => { table.set(id, { obj, token: tok }); } },
                 // Mirrors netutils.removeAndCleanupNode: destroyNode only for auto-spawned (own job id) nodes.
                 removeAndCleanupNode: async node => { if (node.getTapisJobId()) await sweep.destroyNode(node); await sweepDeps.routetable.removeByNode(node); sweepDeps.nodes.remove(node); return true; }
             };
@@ -177,6 +181,9 @@ const makeProvider = async (extra = {}) => {
             const expiredJwt = makeJwt('alice', 'portals', -600);
             seedSweep('clusterodx-0-incident', 'u-incident', { bearerExpiresAt: clock - 600 * 1000 }, expiredJwt); tapisJobs.set('u-incident', { status: 'FINISHED' });
             list.push(dead('u-incident'));
+            // Its running task, and one that had already completed on the worker.
+            sweepRoutes.set('u-incident', { 'task-walllimit': { token: expiredJwt }, 'task-done': { token: expiredJwt } });
+            table.set('task-done', { obj: { taskInfo: { uuid: 'task-done', status: { code: statusCodes.COMPLETED } } }, token: expiredJwt });
             // No token at all (restart): removed, one operator line.
             seedSweep('clusterodx-0-restart', 'u-restart', {}, null); tapisJobs.set('u-restart', { status: 'RUNNING' });
             list.push(dead('u-restart'));
@@ -187,6 +194,7 @@ const makeProvider = async (extra = {}) => {
             list.push(dead('u-norecord'));
             // Comes back online before the deadline: counter resets.
             const blip = dead('u-blip'); list.push(blip);
+            sweepRoutes.set('u-blip', { 'task-blip': { token } });
 
             const errorsBefore = errors.length;
             const cancelsBefore = cancels.length;
@@ -198,6 +206,15 @@ const makeProvider = async (extra = {}) => {
             await sweep.registry.flush();
             assert.deepStrictEqual(list.map(n => n.tapisJobId), ['u-blip'], 'offline workers removed after three ticks and maxUploadTime; the one that came back is kept');
             assert.deepStrictEqual(routesRemoved.sort(), ['u-incident', 'u-norecord', 'u-restart', 'u-running-dead'], 'routes are dropped with each node');
+            // The task routed to the removed worker is failed, so WebODM stops waiting on it.
+            const lost = table.get('task-walllimit');
+            assert.ok(lost, 'the routed task gets a task table entry');
+            assert.strictEqual(lost.obj.taskInfo.status.code, statusCodes.FAILED);
+            assert.strictEqual(lost.obj.taskInfo.status.errorMessage,
+                'Tapis job u-incident stopped answering for 61 minutes, so its worker was removed. The job most likely reached its time limit. Check the job in Tapis.');
+            assert.strictEqual(lost.token, expiredJwt, 'the owner token stays with the entry, so the owner can read it');
+            assert.strictEqual(table.get('task-done').obj.taskInfo.status.code, statusCodes.COMPLETED, 'a task that already ended is left alone');
+            assert.ok(!table.has('task-blip'), 'a worker that came back keeps its task running');
             assert.strictEqual(sweep.registry.get('clusterodx-0-incident').state, STATES.UNREACHABLE, 'expired bearer: nothing to cancel with, operator told');
             assert.ok(!cancels.includes('/v3/jobs/u-incident/cancel'), 'no cancel is attempted with an expired bearer');
             assert.strictEqual(sweep.registry.get('clusterodx-0-restart').state, STATES.UNREACHABLE);
@@ -218,11 +235,13 @@ const makeProvider = async (extra = {}) => {
             // Dry run: the sweep only announces.
             const dryIdle = await makeProvider({ tapis: { vacuumDryRun: true } });
             const dryList = [dead('u-dry-dead')];
+            sweepRoutes.set('u-dry-dead', { 'task-dry': { token } });
             const dryDeps = Object.assign({}, sweepDeps, { nodes: { find: fn => dryList.find(fn), filter: fn => dryList.filter(fn), remove: () => assert.fail('dry run must not remove') }, removeAndCleanupNode: async () => assert.fail('dry run must not clean up') });
             let dryClock = Date.now();
             dryDeps.now = () => dryClock;
             for (let i = 0; i < 3; i++) { dryClock += 31 * MIN; await dryIdle.vacuum(dryDeps); }
             assert.strictEqual(dryList.length, 1);
+            assert.ok(!table.has('task-dry'), 'dry run fails no task');
             assert.ok(messages.some(m => m.includes('vacuum would remove offline worker')));
 
             // Legacy workers (role "worker" replicas): only nodeData.tapisJobUuid, no own job id.
@@ -234,6 +253,8 @@ const makeProvider = async (extra = {}) => {
             });
             const replicaA = legacy(60598), replicaB = legacy(60600), aliveSibling = legacy(60601, { online: true });
             list.push(replicaA, replicaB, aliveSibling);
+            sweepRoutes.set('legacy-60598', { 'task-replica': { token } });
+            sweepRoutes.set('legacy-60601', { 'task-alive-replica': { token } });
             const legacyCancelsBefore = cancels.length;
             await sweep.vacuum(sweepDeps);
             clock += 30 * MIN; await sweep.vacuum(sweepDeps);
@@ -241,6 +262,10 @@ const makeProvider = async (extra = {}) => {
             clock += 31 * MIN; await sweep.vacuum(sweepDeps);
             assert.ok(!list.includes(replicaA) && !list.includes(replicaB), 'both offline replicas sharing a job are removed');
             assert.ok(list.includes(aliveSibling), 'an online replica of the same job is kept');
+            assert.strictEqual(table.get('task-replica').obj.taskInfo.status.errorMessage,
+                'A worker of Tapis job u-legacy-shared stopped answering for 61 minutes, so it was removed. Check the job in Tapis.',
+                'a replica task names the shared job and makes no time-limit guess');
+            assert.ok(!table.has('task-alive-replica'), 'the online replica keeps its task');
             assert.ok(routesRemoved.includes('legacy-60598') && routesRemoved.includes('legacy-60600'), 'legacy replica routes are dropped');
             assert.strictEqual(cancels.length, legacyCancelsBefore, 'removing a legacy replica never cancels the shared job');
             assert.ok(messages.some(m => m.includes('vacuum remove offline legacy worker') && m.includes('"user":"bob@portals"') && m.includes('u-legacy-shared')), 'legacy removal logged with owner and job');

@@ -168,7 +168,8 @@ and 3 depend on Phase 1 and on the Tapis behaviour checks listed under Open ques
     assigned or reserved for longer than `maxUploadTime` across at least three consecutive
     ticks → `removeAndCleanupNode`.
   - `registered` node offline for longer than `maxUploadTime` across at least three
-    consecutive failed probes → remove node, cancel job.
+    consecutive failed probes → remove node, cancel job, fail the tasks routed to it
+    (added 2026-12-05, see Decisions).
   - `cancelRequested`/`cancelFailed` → retry via the helper with backoff.
   - Any of the above when the in-memory token is missing or past `bearerExpiresAt` →
     state `unreachable`, one `error` line `[TAPIS] orphan requires operator action` with
@@ -413,6 +414,24 @@ Manual on LS6, pass criteria in log lines:
   with an expired bearer runs to its Slurm limit (accepted: it can still take other
   users' tasks). The per-record `offlineTicks` field is no longer written. Rejected
   alternative: persisting tokens so the old path could cancel; still out of scope.
+- **Deviation, 2026-12-05 (production incident):** the offline sweep removed a worker
+  and its routes but left the task routed to it running. A 6-hour job reached its Slurm
+  wall limit after the owner's bearer had expired, so the record pass never read the
+  terminal status and `failTasks` never ran. Once the routes were gone, `/info` for the
+  task answered "no task table entry", and WebODM (task lifecycle flag on) holds a task on
+  an error answer, so it showed the task as running indefinitely. Fix: the sweep reads the
+  node's routes before `removeAndCleanupNode` and, after a successful removal, fails those
+  tasks through `failTasks` with "Tapis job <uuid> stopped answering for N minutes, so its
+  worker was removed. The job most likely reached its time limit. Check the job in Tapis."
+  Tapis is not asked (that needs a usable token); with one, the record pass normally reads
+  the terminal status first and fails the tasks with the job's own outcome. Only routed
+  tasks are failed, not a pending task. A task routed to one silent replica of a
+  multi-node job gets "A worker of Tapis job <uuid> stopped answering ..." with no
+  time-limit guess. A cancel of a routed task is passed to the worker and leaves no
+  cancel state here, so a task the user was cancelling is failed too; WebODM is to end
+  such a task as canceled (its follow-up). Limits: the failed entry lives in the in-memory
+  task table, so a ClusterODX restart before WebODM reads it brings back the old answer;
+  an idle worker whose only task failed still runs to its wall limit (a separate change).
 
 ## User feedback / decisions
 

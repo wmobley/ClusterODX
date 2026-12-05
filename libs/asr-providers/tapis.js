@@ -505,11 +505,29 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         const tasks = new Map();
         const pending = this.findPendingTask(tapisJobId);
         if (pending && pending.taskId) tasks.set(pending.taskId, pending.token || null);
-        if (node) {
-            const routes = (await routetable.findByNode(node)) || {};
-            for (const [taskId, route] of Object.entries(routes)) tasks.set(taskId, route && route.token || null);
-        }
+        for (const { taskId, token } of await this.collectNodeTasks(node, routetable)) tasks.set(taskId, token);
         return [...tasks].map(([taskId, token]) => ({ taskId, token }));
+    }
+
+    // Tasks routed to one worker node, with their owner tokens.
+    async collectNodeTasks(node, routetable) {
+        if (!node) return [];
+        const routes = (await routetable.findByNode(node)) || {};
+        return Object.entries(routes).map(([taskId, route]) => ({ taskId, token: (route && route.token) || null }));
+    }
+
+    // The reason given to the tasks of a worker removed for silence. Tapis was not asked
+    // (that path fails tasks with the job's own outcome), so the wall limit is a likely cause
+    // for a job's own worker. One silent replica of a multi-node job says nothing about the
+    // job, which may still be running.
+    offlineFailureMessage(tapisJobId, silentMs, replica = false) {
+        const minutes = Math.max(1, Math.round(Number(silentMs || 0) / 60000));
+        const job = tapisJobId ? `Tapis job ${tapisJobId}` : 'the Tapis job';
+        const text = replica
+            ? `A worker of ${job} stopped answering for ${minutes} minutes, so it was removed. Check the job in Tapis.`
+            : `${job.charAt(0).toUpperCase()}${job.slice(1)} stopped answering for ${minutes} minutes, so its worker was removed. ` +
+              'The job most likely reached its time limit. Check the job in Tapis.';
+        return TapisJobRegistry.stripSensitive(text);
     }
 
     failureMessage(job) {
@@ -1065,7 +1083,15 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                         state: null, queue: null
                     };
                     await act(record, tapisJobId ? 'remove offline worker' : 'remove offline legacy worker', async () => {
-                        if (await removeAndCleanupNode(node)) offline.delete(key);
+                        // The tasks routed to the worker can no longer report: read them before
+                        // the routes go, then fail them, so WebODM stops waiting on a task that
+                        // has no route and no task table entry. The reason is a guess, since the
+                        // job's real end (often the wall limit) needs a Tapis call and a token.
+                        const lostTasks = await this.collectNodeTasks(node, routetable).catch(() => []);
+                        if (await removeAndCleanupNode(node)) {
+                            offline.delete(key);
+                            if (lostTasks.length) await this.failTasks(lostTasks, this.offlineFailureMessage(record.tapisJobId, now - seen.since, !tapisJobId), tasktable);
+                        }
                     });
                 } catch (error) {
                     logger.warn(`[TAPIS] vacuum skipped offline check for ${node}: ${error.message}`);
