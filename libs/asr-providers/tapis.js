@@ -93,6 +93,12 @@ const FAILED_STATUSES = new Set(['CANCELLED', 'FAILED']);
 const MAX_FAILURE_MESSAGE_LENGTH = 300;
 const RESUME_LOOKUP_TTL_MS = 60 * 1000;
 const DEFAULT_MAX_QUEUE_WAIT_MINUTES = { 'vm-small': 240, normal: 720, default: 480 };
+// Longest lifetime asked of the Tapis Tokens API for a per-job token.
+const MAX_JOB_TOKEN_TTL_SECONDS = 172800;
+const MIN_JOB_TOKEN_TTL_SECONDS = 600;
+const JOB_TOKEN_MINT_TIMEOUT_MS = 10000;
+const DEFAULT_JOB_TOKEN_GRACE_MINUTES = 60;
+const JOB_TOKEN_REVOKE_TIMEOUT_MS = 5000;
 
 const ACTIVE_STATUSES = new Set([
     'PENDING', 'PROCESSING_INPUTS', 'STAGING_INPUTS', 'STAGING_JOB',
@@ -176,6 +182,10 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         this.unconfirmedSubmissions = new Map();
         // Host names of createNode calls in progress (their job may not be recorded yet).
         this.creatingNodes = new Set();
+        // Jobs that were submitted on the owner token because a job token could not be minted.
+        this.jobTokenFallbacks = 0;
+        // Revoke calls in flight (best effort, never awaited by the request that started them).
+        this.tokenRevokes = new Set();
     }
 
     async initialize() {
@@ -204,6 +214,7 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
             if (typeof this.vacuumTimer.unref === 'function') this.vacuumTimer.unref();
         }
         this.unknownJobCancels = { byOwner: new Map(), byJob: new Map() };
+        this.jobTokenSettings(); // reports a configuration problem at startup
     }
 
     // Optional instance tag in the job name so two ClusterODX deployments sharing
@@ -550,7 +561,9 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                 const code = info && info.status && info.status.code;
                 if ([statusCodes.FAILED, statusCodes.COMPLETED, statusCodes.CANCELED].includes(code)) continue;
                 const taskInfo = Object.assign({
-                    uuid: taskId, name: taskId, dateCreated: Date.now(), progress: 0, processingTime: -1
+                    uuid: taskId, name: taskId, dateCreated: Date.now(), progress: 0, processingTime: -1,
+                    // Fields the task-info reader of WebODM requires.
+                    imagesCount: 0, options: []
                 }, info || {}, { status: { code: statusCodes.FAILED, errorMessage: message } });
                 const failedEntry = Object.assign({}, existing || {}, {
                     taskInfo,
@@ -935,11 +948,156 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         return (response && response.data && response.data.result) || null;
     }
 
-    tokenFor(tapisJobId) {
+    // The credential for ClusterODX's own Tapis calls on a job: the job token while it
+    // is held and has not expired, otherwise the owner token. `expiresAt` is the expiry
+    // of the job token (null for the owner token, whose expiry the registry records).
+    credentialFor(tapisJobId, now = Date.now()) {
         const active = this.activeJobs.get(tapisJobId);
-        if (active && active.token) return active.token;
         const pending = this.findPendingTask(tapisJobId);
-        return pending && pending.token ? pending.token : null;
+        for (const holder of [active, pending]) {
+            if (holder && holder.jobToken && !(holder.jobTokenExpiresAt && holder.jobTokenExpiresAt <= now)) {
+                return { token: holder.jobToken, expiresAt: holder.jobTokenExpiresAt || null, isJob: true };
+            }
+        }
+        const owner = (active && active.token) || (pending && pending.token) || null;
+        return { token: owner, expiresAt: null, isJob: false };
+    }
+
+    tokenFor(tapisJobId, now = Date.now()) {
+        return this.credentialFor(tapisJobId, now).token;
+    }
+
+    // The token for a cancel or status read on a job held in `holder`: its job token
+    // while valid, else `ownerToken` (a request token or the stored owner token).
+    pickToken(holder, ownerToken, now = Date.now()) {
+        if (holder && holder.jobToken && !(holder.jobTokenExpiresAt && holder.jobTokenExpiresAt <= now)) return holder.jobToken;
+        return ownerToken || (holder && holder.token) || null;
+    }
+
+    // ---- Per-job token ---------------------------------------------------------
+    // One token per job, minted at submit with the owner's token, held in memory only
+    // (`jobToken` on the pending and active entries) and used only for ClusterODX's own
+    // Tapis calls on that job. It is never given to the worker, never stored in the
+    // route table, task table or registry, and never adopted in place of the owner token.
+
+    jobTokenSettings() {
+        const enabled = this.getConfig('tapis.jobTokenKeeper.enabled', false) === true;
+        const prefix = String(this.getConfig('tapis.jobTokenKeeper.targetSitePrefix', '') || '').trim();
+        const grace = Number(this.getConfig('tapis.jobTokenKeeper.graceMinutes', DEFAULT_JOB_TOKEN_GRACE_MINUTES));
+        const graceMinutes = Number.isFinite(grace) && grace >= 0 ? grace : DEFAULT_JOB_TOKEN_GRACE_MINUTES;
+        if (enabled && !prefix) {
+            if (!this.jobTokenConfigReported) {
+                this.jobTokenConfigReported = true;
+                logger.error('[TAPIS] tapis.jobTokenKeeper.enabled is set but tapis.jobTokenKeeper.targetSitePrefix is missing; per-job tokens stay off');
+            }
+            return { enabled: false };
+        }
+        return { enabled, prefix, graceMs: graceMinutes * 60 * 1000 };
+    }
+
+    getJobTokenFallbackCount() { return this.jobTokenFallbacks; }
+
+    // Mint the job token. Resolves to { token, expiresAt }, or null when the keeper is
+    // off or the mint failed (the job then runs on the owner token; the fallback is
+    // logged with the user and job name and counted).
+    async mintJobToken(ownerToken, { queue, maxMinutes, jobName }) {
+        const settings = this.jobTokenSettings();
+        if (!settings.enabled) return null;
+        const identity = extractUserFromToken(ownerToken);
+        const user = identity ? identity.fullUser : 'unknown';
+        const fallBack = (reason, details = {}) => {
+            this.jobTokenFallbacks += 1;
+            logger.warn(`[TAPIS] job token not minted, the owner token is used: ${JSON.stringify({ user, jobName, reason, ...details })}`);
+            return null;
+        };
+        if (!identity) return fallBack('the owner token has no Tapis identity');
+        const wantedSeconds = Math.floor((this.maxQueueWaitMs(queue) + maxMinutes * 60 * 1000 + settings.graceMs) / 1000);
+        if (!Number.isFinite(wantedSeconds) || wantedSeconds < MIN_JOB_TOKEN_TTL_SECONDS) return fallBack('the token lifetime is not valid');
+        const ttlSeconds = Math.min(MAX_JOB_TOKEN_TTL_SECONDS, wantedSeconds);
+        const body = {
+            token_tenant_id: identity.tenantId,
+            account_type: 'user',
+            token_username: identity.username,
+            target_site_id: `${settings.prefix}-${crypto.randomBytes(8).toString('hex')}`,
+            access_token_ttl: ttlSeconds
+        };
+        let response;
+        try {
+            response = await this.createApiClient(ownerToken).post('/v3/tokens', body, { timeout: JOB_TOKEN_MINT_TIMEOUT_MS });
+        } catch (error) {
+            return fallBack('mint request failed', {
+                status: (error.response && error.response.status) || null,
+                code: error.code || null,
+                message: TapisJobRegistry.stripSensitive(String(error.message || '').slice(0, 200))
+            });
+        }
+        const minted = response && response.data && response.data.result
+            && response.data.result.access_token && response.data.result.access_token.access_token;
+        const mintedIdentity = typeof minted === 'string' ? extractUserFromToken(minted) : null;
+        if (!mintedIdentity || !mintedIdentity.expiresAt || mintedIdentity.username !== identity.username
+            || mintedIdentity.tenantId !== identity.tenantId) {
+            return fallBack('mint answer malformed');
+        }
+        logger.info(`[TAPIS] job token minted: ${JSON.stringify({ user, jobName, ttlSeconds, expiresAt: new Date(mintedIdentity.expiresAt).toISOString() })}`);
+        return { token: minted, expiresAt: mintedIdentity.expiresAt };
+    }
+
+    // Best-effort revoke; tracked so shutdown and tests can wait for it. The job token
+    // authenticates its own revoke; the owner token is tried when that is refused.
+    startRevoke(jobToken, ownerToken, details = {}) {
+        const user = describeTokenUser(jobToken);
+        const attempt = async () => {
+            let last = null;
+            for (const credential of [jobToken, ownerToken].filter((value, index, all) => value && all.indexOf(value) === index)) {
+                try {
+                    await this.createApiClient(credential).post('/v3/tokens/revoke', { token: jobToken }, { timeout: JOB_TOKEN_REVOKE_TIMEOUT_MS });
+                    logger.info(`[TAPIS] job token revoked: ${JSON.stringify({ user, ...details })}`);
+                    return;
+                } catch (error) {
+                    last = error;
+                }
+            }
+            logger.warn(`[TAPIS] job token revoke failed: ${JSON.stringify({
+                user, ...details,
+                status: (last && last.response && last.response.status) || null,
+                message: TapisJobRegistry.stripSensitive(String((last && last.message) || '').slice(0, 200))
+            })}`);
+        };
+        const run = attempt().catch(() => {}).then(() => { this.tokenRevokes.delete(run); });
+        this.tokenRevokes.add(run);
+        return run;
+    }
+
+    // Drop the job token held for a job and revoke it (not awaited). Called wherever a
+    // job ends or its cancel is confirmed; `extraHolders` covers an entry already taken
+    // out of the maps.
+    releaseJobToken(tapisJobId, ...extraHolders) {
+        const holders = [this.activeJobs.get(tapisJobId), this.findPendingTask(tapisJobId), ...extraHolders].filter(Boolean);
+        const jobToken = holders.map(holder => holder.jobToken).find(Boolean);
+        const ownerToken = holders.map(holder => holder.token).find(Boolean) || null;
+        for (const holder of holders) {
+            delete holder.jobToken;
+            delete holder.jobTokenExpiresAt;
+        }
+        if (!jobToken) return null;
+        return this.startRevoke(jobToken, ownerToken, { tapisJobId });
+    }
+
+    async flushRevokes() {
+        await Promise.all([...this.tokenRevokes]);
+    }
+
+    // Graceful shutdown: the in-memory tokens are lost with the process, so revoke them
+    // now, within `timeoutMs`. A hard kill skips this and the tokens expire on their own.
+    async revokeAllJobTokens({ timeoutMs = JOB_TOKEN_REVOKE_TIMEOUT_MS } = {}) {
+        const ids = new Set([...this.activeJobs.keys(), ...new Set([...this.pendingTasks.values()].map(pending => pending.tapisJobId))]);
+        for (const id of ids) if (id) this.releaseJobToken(id);
+        let timer;
+        await Promise.race([
+            this.flushRevokes(),
+            new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); })
+        ]);
+        clearTimeout(timer);
     }
 
     maxQueueWaitMs(queue) {
@@ -1036,6 +1194,7 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
             this.recordState(record.jobName, STATES.CANCEL_REQUESTED, { cancelRequestedAt: now, reason });
             const cancelled = await this.cancelJob(token, record.tapisJobId);
             if (isTerminalOutcome(cancelled)) {
+                this.releaseJobToken(record.tapisJobId);
                 this.activeJobs.delete(record.tapisJobId);
                 this.consumePendingTask(record.tapisJobId);
                 this.recordState(record.jobName, STATES.DONE, { doneReason: reason });
@@ -1090,7 +1249,11 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                         const lostTasks = await this.collectNodeTasks(node, routetable).catch(() => []);
                         if (await removeAndCleanupNode(node)) {
                             offline.delete(key);
-                            if (lostTasks.length) await this.failTasks(lostTasks, this.offlineFailureMessage(record.tapisJobId, now - seen.since, !tapisJobId), tasktable);
+                            if (lostTasks.length) {
+                                await this.failTasks(lostTasks, this.offlineFailureMessage(record.tapisJobId, now - seen.since, !tapisJobId), tasktable);
+                                // No Tapis read backs this failure, so an earlier status (RUNNING) must not keep showing in the task's answers.
+                                if (record.jobName) this.recordUpsert({ jobName: record.jobName, tapisStatus: 'UNKNOWN', tapisStatusAt: now });
+                            }
                         }
                     });
                 } catch (error) {
@@ -1106,7 +1269,8 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
             const lastLookup = record => (!record.tapisJobId && (this.unconfirmedSubmissions.get(record.jobName) || {}).lastLookupAt) || 0;
             for (const record of this.registry.open().sort((a, b) => lastLookup(a) - lastLookup(b))) {
                 try {
-                    const token = record.tapisJobId ? this.tokenFor(record.tapisJobId) : null;
+                    const credential = record.tapisJobId ? this.credentialFor(record.tapisJobId, now) : { token: null };
+                    const token = credential.token;
                     const age = now - Number(record.submittedAt || record.createdAt || now);
                     // A registered worker whose node still exists needs no token to be left
                     // alone: it becomes an orphan only once something has to be cancelled.
@@ -1145,7 +1309,9 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                         continue;
                     }
 
-                    if (record.bearerExpiresAt && record.bearerExpiresAt <= now) {
+                    // The expiry that counts is the one of the token in use: the job token when held.
+                    const usedExpiresAt = credential.isJob ? credential.expiresAt : record.bearerExpiresAt;
+                    if (usedExpiresAt && usedExpiresAt <= now) {
                         if (!hasWorker) markUnreachable(record, 'token expired');
                         continue;
                     }
@@ -1169,6 +1335,7 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                     } catch (error) {
                         if (error.response && error.response.status === 404) {
                             await act(record, 'close missing job', async () => {
+                                this.releaseJobToken(record.tapisJobId);
                                 this.recordState(record.jobName, STATES.DONE, { doneReason: 'not found in Tapis' });
                                 await this.settleTaskCancel(record.taskId, true);
                             });
@@ -1193,6 +1360,7 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                             // Read who depends on the job before its pending entry and routes go.
                             const lostTasks = FAILED_STATUSES.has(tapisStatus)
                                 ? await this.collectJobTasks(record.tapisJobId, node, routetable).catch(() => []) : [];
+                            this.releaseJobToken(record.tapisJobId);
                             this.activeJobs.delete(record.tapisJobId);
                             this.consumePendingTask(record.tapisJobId);
                             this.recordState(record.jobName, STATES.DONE, {
@@ -1280,9 +1448,11 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
     // Keep a job whose cancel did not succeed so a later sweep can retry while
     // the token is still valid. Tokens live only in memory.
     parkCancelFailed(tapisJobId, token, outcome, extra = {}) {
-        this.activeJobs.set(tapisJobId, Object.assign(this.activeJobs.get(tapisJobId) || {}, extra, {
+        // The held `token` is the owner's; a job token that did the cancel stays in `jobToken`.
+        const holders = [this.activeJobs.get(tapisJobId), this.findPendingTask(tapisJobId)];
+        const isJobToken = !!token && holders.some(holder => holder && holder.jobToken === token);
+        this.activeJobs.set(tapisJobId, Object.assign(this.activeJobs.get(tapisJobId) || {}, extra, token && !isJobToken ? { token } : {}, {
             tapisJobId,
-            token,
             status: 'cancelFailed',
             cancelOutcome: outcome && outcome.outcome,
             cancelRequestedAt: Date.now()
@@ -1643,6 +1813,7 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
             appArgNames: jobSummary.appArgNames,
             envVariableKeys: jobSummary.envVariableKeys
         })}`);
+        const minted = await this.mintJobToken(token, { queue: job.execSystemLogicalQueue, maxMinutes: job.maxMinutes, jobName: job.name });
         const timeoutMs = this.getSubmitTimeoutMs();
         const startedAt = Date.now();
         this.recordUpsert({
@@ -1696,6 +1867,8 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                 }
             }
             if (!uuid) {
+                // No job holds the token: it is not kept.
+                if (minted) this.startRevoke(minted.token, token, { jobName: job.name });
                 const failed = this.recordUpsert({
                     jobName: job.name,
                     state: definiteRejection ? STATES.DONE : STATES.SUBMITTING,
@@ -1722,7 +1895,8 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                 elapsedMs: Date.now() - startedAt
             })}`);
         }
-        this.activeJobs.set(uuid, { jobId, imagesCount, status: 'SUBMITTING', token });
+        this.activeJobs.set(uuid, Object.assign({ jobId, imagesCount, status: 'SUBMITTING', token },
+            minted ? { jobToken: minted.token, jobTokenExpiresAt: minted.expiresAt } : {}));
         this.unconfirmedSubmissions.delete(job.name);
         this.recordUpsert({ jobName: job.name, tapisJobId: uuid, state: STATES.SUBMITTED, acceptedAt: Date.now(), reconciled });
         return { primaryJobId: uuid, submittedJobs: [{ tapisJobId: uuid, jobName: job.name }] };
@@ -1786,8 +1960,9 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
             });
         }
         if (status && status.aborted) {
-            const cancelled = await this.cancelJob(token, submission.primaryJobId);
+            const cancelled = await this.cancelJob(this.pickToken(this.activeJobs.get(submission.primaryJobId), token), submission.primaryJobId);
             if (isTerminalOutcome(cancelled)) {
+                this.releaseJobToken(submission.primaryJobId);
                 this.activeJobs.delete(submission.primaryJobId);
                 this.recordState(submission.primaryJobId, STATES.DONE, { doneReason: 'aborted' });
                 await this.settleTaskCancel(clusterTaskId || hostname, true);
@@ -1821,6 +1996,8 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
                 resumeClass: resume.class || null
             });
         }
+        const heldJob = this.activeJobs.get(submission.primaryJobId);
+        if (heldJob && heldJob.jobToken) Object.assign(pending, { jobToken: heldJob.jobToken, jobTokenExpiresAt: heldJob.jobTokenExpiresAt });
         this.activeJobs.set(submission.primaryJobId, Object.assign(this.activeJobs.get(submission.primaryJobId) || {}, {
             tapisJobId: submission.primaryJobId,
             tapisJobOwner: pending.tapisJobOwner,
@@ -1891,7 +2068,8 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         // Consume first: once a cancel is requested the task must never be handed
         // to a worker, even if Tapis refuses or times out below.
         this.consumePendingTask(identifier);
-        const cancelToken = (options && options.token) || pending.token;
+        const requestToken = (options && options.token) || pending.token;
+        const cancelToken = this.pickToken(pending, requestToken);
         if (!cancelToken) {
             this.markUnreachable(pending.tapisJobId, 'cancel requested but no token in memory (submitted before a restart)');
             return { found: true, confirmed: false, reason: 'no_token' };
@@ -1905,11 +2083,12 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
             if (job && TERMINAL_STATUSES.has(String(job.status || '').toUpperCase())) cancelled = { outcome: 'cancelled' };
         }
         if (isTerminalOutcome(cancelled)) {
+            this.releaseJobToken(pending.tapisJobId, pending);
             this.activeJobs.delete(pending.tapisJobId);
             this.recordState(pending.tapisJobId, STATES.DONE, { doneReason: reason });
             return { found: true, confirmed: true };
         }
-        this.parkCancelFailed(pending.tapisJobId, cancelToken, cancelled, { jobId: pending.jobId, taskId: pending.taskId });
+        this.parkCancelFailed(pending.tapisJobId, requestToken, cancelled, { jobId: pending.jobId, taskId: pending.taskId });
         return { found: true, confirmed: false, reason: cancelled.outcome };
     }
 
@@ -1925,15 +2104,17 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         }
         if (!record || !record.tapisJobId || !open.includes(record.state)) return { found: false, confirmed: true };
         const held = this.activeJobs.get(record.tapisJobId);
-        const token = (options && options.token) || (held && held.token) || null;
+        const requestToken = (options && options.token) || (held && held.token) || null;
+        const token = this.pickToken(held, requestToken);
         if (!token) return { found: false, confirmed: false, reason: 'no_token' };
         const cancelled = await this.cancelJob(token, record.tapisJobId);
         if (isTerminalOutcome(cancelled)) {
+            this.releaseJobToken(record.tapisJobId);
             this.activeJobs.delete(record.tapisJobId);
             this.recordState(record.tapisJobId, STATES.DONE, { doneReason: 'cancelled' });
             return { found: false, confirmed: true };
         }
-        this.parkCancelFailed(record.tapisJobId, token, cancelled);
+        this.parkCancelFailed(record.tapisJobId, requestToken, cancelled);
         return { found: false, confirmed: false, reason: cancelled.outcome };
     }
 
@@ -1949,28 +2130,30 @@ module.exports = class TapisAsrProvider extends AbstractASRProvider {
         if (!node || !node.getTapisJobId) return false;
         const tapisJobId = node.getTapisJobId();
         const active = this.activeJobs.get(tapisJobId);
-        if (!active || !active.token) {
+        const credential = this.credentialFor(tapisJobId);
+        if (!active || !credential.token) {
             logger.warn(`[TAPIS] cannot cancel job ${tapisJobId} for ${node}: no token in memory`);
             this.markUnreachable(tapisJobId, 'node removed but no token in memory (submitted before a restart)');
             return false;
         }
         // An expired bearer cannot cancel anything; say so once instead of sending a
         // request that fails 401 and reopening a record already given up on.
-        const identity = extractUserFromToken(active.token);
+        const expiresAt = credential.isJob ? credential.expiresAt : (extractUserFromToken(credential.token) || {}).expiresAt;
         const record = this.registry && this.registry.get(tapisJobId);
-        if ((identity && identity.expiresAt && identity.expiresAt <= Date.now()) || (record && record.state === STATES.UNREACHABLE)) {
+        if ((expiresAt && expiresAt <= Date.now()) || (record && record.state === STATES.UNREACHABLE)) {
             logger.warn(`[TAPIS] cannot cancel job ${tapisJobId} for ${node}: token expired`);
             this.markUnreachable(tapisJobId, 'node removed but token expired');
             return false;
         }
         this.recordState(tapisJobId, STATES.CANCEL_REQUESTED, { cancelRequestedAt: Date.now() });
-        const cancelled = await this.cancelJob(active.token, tapisJobId);
+        const cancelled = await this.cancelJob(credential.token, tapisJobId);
         if (isTerminalOutcome(cancelled)) {
+            this.releaseJobToken(tapisJobId);
             this.activeJobs.delete(tapisJobId);
             this.recordState(tapisJobId, STATES.DONE, { doneReason: 'node removed' });
             return true;
         }
-        this.parkCancelFailed(tapisJobId, active.token, cancelled);
+        this.parkCancelFailed(tapisJobId, credential.token, cancelled);
         return false;
     }
 

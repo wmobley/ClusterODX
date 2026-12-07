@@ -808,7 +808,11 @@ module.exports = {
     // API
     app.get("/r/info", (req, res) => {
       const { name, version } = package_info;
-      res.json({ name, version });
+      const provider = asrProvider.get();
+      const info = { name, version };
+      // Jobs submitted on the owner token because a per-job token could not be minted.
+      if (provider && typeof provider.getJobTokenFallbackCount === "function") info.jobTokenFallbacks = provider.getJobTokenFallbackCount();
+      res.json(info);
     });
 
     app.get("/r/node/list", (req, res) => {

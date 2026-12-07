@@ -72,6 +72,15 @@ const routetable = require('./libs/routetable');
         if (proxy.splatTasks) proxy.splatTasks.close();
         await nodes.cleanup();
         await routetable.cleanup();
+        // Per-job Tapis tokens live only in this process: revoke them while it can still ask.
+        const asr = require('./libs/asrProvider').get();
+        if (asr && typeof asr.revokeAllJobTokens === 'function'){
+            try{
+                await asr.revokeAllJobTokens();
+            }catch (error){
+                logger.warn(`Could not revoke job tokens at shutdown: ${error.message}`);
+            }
+        }
         
         logger.info("Bye!");
         process.exit(0);

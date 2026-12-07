@@ -6,6 +6,9 @@ export const Header = ({ info, onSignout }) => {
       <div class="row flex-nowrap justify-content-between align-items-center">
         <div class="col-8 d-flex align-items-center">
           <h2 class="text-left mt-2 mb-2">${info.name} ${info.version}</h2>
+          ${info.jobTokenFallbacks > 0 && html`<span class="badge bg-warning text-dark ms-3" title="Jobs submitted on the owner token because a job token could not be minted">
+            Owner-token fallbacks: ${info.jobTokenFallbacks}
+          </span>`}
         </div>
 
         <div class="col-4 d-flex justify-content-end align-items-center">

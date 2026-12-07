@@ -150,12 +150,13 @@ module.exports = {
 
     saveToDisk: async function(){
         return new Promise((resolve, reject) => {
-            fs.writeFile('data/routes.json', JSON.stringify(routes), (err) => {
+            // Owner-only access (a mode applies to a new file; chmod covers an existing one).
+            fs.writeFile('data/routes.json', JSON.stringify(routes), { mode: 0o600 }, (err) => {
                 if (err){
                     logger.warn(`Cannot save routes to disk: ${err.message}`);
                     reject(err);
                 }else{
-                    resolve();
+                    fs.chmod('data/routes.json', 0o600, () => resolve());
                 }
             });
         });

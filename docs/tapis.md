@@ -699,8 +699,33 @@ All under the private Tapis ASR configuration file.
 | `tapis.registryRetentionDays` | `7` | Keep closed records this long |
 | `tapis.maxUnauthorizedCancelRetries` | `3` | 401/403 cancel outcomes before a job is marked `unreachable` |
 | `tapis.instanceId` | unset | Tag in job names (`clusterodx-<n>-<id>-…`) |
+| `tapis.jobTokenKeeper.enabled` | `false` | Mint one token per job at submit (see Job token) |
+| `tapis.jobTokenKeeper.graceMinutes` | `60` | Added to queue wait plus maximum run time when sizing the token lifetime |
+| `tapis.jobTokenKeeper.targetSitePrefix` | unset | Required when enabled; prefix of the `target_site_id` sent to Tapis. When missing, ClusterODX logs an error and keeps per-job tokens off |
 | `maxUploadTime` | `3600` | Seconds a registered worker may sit idle (now live for Tapis) |
 | `worker.cancelUnknownJobs` | `false` | Cancel verified unknown jobs at registration |
+
+### Job token
+
+With `tapis.jobTokenKeeper.enabled: true`, ClusterODX mints one Tapis token per job at
+submit (`POST /v3/tokens`, authorised by the owner's token, same user, tenant
+`tapis.tenantId`). Its lifetime is `min(48 h, queue wait bound + maximum run time +
+graceMinutes)`. The token is held in memory only, beside the owner token.
+
+- It is used only for ClusterODX's own Tapis calls on that job: the vacuum's status
+  read, cancels (WebODM cancel, vacuum retry, aborted submit) and `destroyNode`. This lets
+  the vacuum read a job that reached its wall limit, and cancel it, after the owner's own
+  token has expired. The expiry check uses the expiry of the token in use.
+- It is never given to the worker, never stored in the route table, the task table or the
+  job registry, and never replaces the owner token in the refresh paths.
+- It is revoked (`POST /v3/tokens/revoke`, best effort) when the job ends or its cancel is
+  confirmed, and on a graceful shutdown.
+- It is lost on a restart, as the owner token is; a restored job uses the owner token.
+- If the mint fails, the job is submitted with the owner token as before. ClusterODX logs a
+  `job token not minted` warning with the user and job name, and the admin page shows the
+  count of such fallbacks since start.
+
+Log lines for the token carry the user and job name, never a token.
 
 ### Operator procedure for `unreachable` orphans
 
@@ -845,7 +870,7 @@ routed to that worker, or still waiting for it, in the task table: `status.code`
 `FAILED` and `status.errorMessage` = `<remoteOutcome>: <lastMessage>` (300 characters
 at most, token-like strings redacted). WebODM's `last_error` then shows the real reason
 instead of a lost node. A task already `COMPLETED`/`FAILED`/`CANCELED` in the table
-is left alone. `remoteOutcome` is also stored in the registry record. Only the
+is left alone. `remoteOutcome` is also stored in the registry record. Failed-task answers carry `imagesCount: 0` and `options: []` when the entry had none. A task failed by the offline-worker sweep reports `tapisStatus: UNKNOWN` (no Tapis read backs that failure) until the vacuum reads the job again. Only the
 vacuum sees this, so the message appears within `tapis.vacuumIntervalSeconds`.
 
 ### Known limits
