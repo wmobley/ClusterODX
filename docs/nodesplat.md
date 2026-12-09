@@ -39,9 +39,10 @@ ClusterODX base URL only (for example `https://clusterodm.tacc.utexas.edu`). The
 | `profileLabel` | `Standard GPU node` — how WebODM names the base profile |
 | `nodeProfiles` | `{}` — extra node sizes users may choose; see below |
 | `storeDir` | `data/splat-tasks` (0700; records 0600; one process lock, single replica only) |
-| `maxConcurrentRuns` | `1` |
+| `maxConcurrentRuns` | `1` — records that may hold a GPU: not terminal, inside their worker lease, and not a verified result whose worker was already acknowledged |
 | `maxLogBytes` / `maxPageLines` / `maxPageBytes` | 50 MiB / 500 / 256 KiB |
 | `grantMaxAgeSeconds` / `workerLeaseSeconds` | 300 / 86400 |
+| `trackIntervalSeconds` | `60` — how often registered workers are polled without an owner sync; `0` turns the loop off |
 | `grantKeys` | `{}` — `{ "<issuer>": { "<key_id>": "<secret>" } }` |
 | `profile` | required: `baseUrl` (https), `tenantId`, `appId`, `appVersion`, `executionSystemId`, `archiveSystemId`, `queue`, `allocation`, `coresPerNode`, `memoryMB`, `maxMinutes`, `callbackUrl`, `workerBindHost`, `workerPort`. Optional `image` (a `docker://` reference for the all-in-one runtime image; pin `@sha256:` for a fixed runtime), `sifCacheDir` (absolute directory where the pulled image is cached; pre-warm it before the first job) and `runMode` (`container`, the default, or `host`). Optional `nodeBin` (absolute path to a Node.js >= 22 binary on the shared filesystem; passed to the job as `NODESPLAT_NODE_BIN` when the compute node has none on `PATH`). Optional shared-storage overrides: `inputRoot`, `outputRoot` (this host's view) and `workerInputRoot`, `workerOutputRoot` (the LS6 view) |
 
@@ -117,12 +118,22 @@ Tapis could not be reached.
 
 ## Worker status and handoff
 
-There are no worker heartbeats. An owner-authenticated `sync` polls the registered worker's
-`/task/:uuid/info` (phase, progress, worker status); a failed poll is only a stale signal. When
-the worker reports `result_ready`, ClusterODX verifies the published artifacts, records
-`result_ready` and acknowledges with `POST /task/remove` on the worker (retried by later syncs
-until it succeeds). A worker-reported failure or cancel is acknowledged the same way, and the
-Tapis allocation result decides the final state.
+There are no worker heartbeats. ClusterODX polls the registered worker's `/task/:uuid/info`
+(phase, progress, worker status) on every owner-authenticated `sync` and, every
+`trackIntervalSeconds`, on its own. The background poll uses only the per-job worker credential:
+it makes no Tapis call and needs no Tapis token, so it keeps working after the owner's sign-in has
+expired. It skips terminal and revoked records, records without a registered worker session
+(after a restart, until the worker's next registration keepalive), records busy with a `sync`, and
+workers whose result or failure is already acknowledged. A failed poll is only a stale signal.
+
+When the worker reports `result_ready`, ClusterODX verifies the published artifacts, records
+`result_ready` and acknowledges with `POST /task/remove` on the worker (retried by later polls
+until it succeeds), so the worker exits and the GPU is released as soon as training ends. A
+worker-reported failure or cancel is acknowledged the same way. The Tapis allocation result,
+read by the next owner `sync`, decides the final state (`ready`, `failed` or `canceled`). WebODM may
+import a verified model without that sync (its owner signed out), so an acknowledged `result_ready`
+record no longer counts against `maxConcurrentRuns`; it becomes removable, and is vacuumed, once its
+worker lease ends.
 
 The job receives `NODESPLAT_API_CAPABILITY` (random per job; only its hash is stored by ClusterODX) and
 `NODESPLAT_CALLBACK_URL`. No cluster-wide secret is placed in the job environment.
@@ -143,7 +154,10 @@ A Tapis job in `BLOCKED` never reached SLURM: Tapis is holding it, typically for
 (`QUOTA_EXCEEDED`) and for up to two days before it fails with `JOBS_RECOVERY_EXPIRED`. The task
 stays `queued` with phase `Held by Tapis: job quota exceeded` (or `Held by Tapis (BLOCKED)`), and
 a job Tapis aborts before it ran fails with `Tapis aborted the GPU job before it ran. Tapis: ...`
-instead of pointing at a worker console that never existed. Note that an app's `maxJobsPerUser`
+instead of pointing at a worker console that never existed. A job that has a SLURM id but neither
+a registered worker nor a console (for example one the scheduler cancelled, "CANCELLED by 0") fails
+with phase `Ended on LS6 before the worker started` and `LS6 ended the GPU job before the training
+worker started, so there is no training output. You can start the run again. Tapis: ...`. Note that an app's `maxJobsPerUser`
 counts all of the user's active jobs on the execution system, not only this app's.
 
 A run that fails without a model and whose console ends (last 64 KiB) with an out-of-memory
