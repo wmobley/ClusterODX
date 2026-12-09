@@ -56,6 +56,7 @@ module.exports = {
             const sweep = () => { try { splatTasks.vacuum(); } catch (e) { logger.warn(`NodeSplat vacuum failed: ${e.message}`); } };
             setInterval(sweep, 1000 * 60 * 10).unref();
             sweep();
+            splatTasks.startTracking();
         }
 
         setInterval(() => {

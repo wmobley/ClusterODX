@@ -12,7 +12,7 @@ const {cancelTapisJob,isTerminalOutcome} = require('./tapisCancel');
 const defaults = {
     enabled:false, profileId:'nodesplat-v1', instanceId:'', storeDir:'data/splat-tasks',
     maxConcurrentRuns:1, maxLogBytes:52428800, maxPageLines:500, maxPageBytes:262144,
-    maxResultBytes:8*1024*1024*1024, grantMaxAgeSeconds:300, workerLeaseSeconds:86400, retentionDays:7,
+    maxResultBytes:8*1024*1024*1024, grantMaxAgeSeconds:300, workerLeaseSeconds:86400, retentionDays:7, trackIntervalSeconds:60,
     grantKeys:{}, profile:{}, profileLabel:'Standard GPU node', nodeProfiles:{}
 };
 // A node profile changes only where and how big the Tapis job is; everything else comes from `profile`.
@@ -129,7 +129,51 @@ class SplatTasks {
             this.store=dependencies.store || new SplatTaskStore(this.config.storeDir);
         }
     }
-    close() { if(this.store) this.store.close(); }
+    close() { this.stopTracking(); if(this.store) this.store.close(); }
+    // Worker-only tracking: poll each registered worker with its own per-job credential, so phase and progress stay
+    // current and a verified result is acknowledged (the worker exits, releasing the GPU) even while the owner is
+    // signed out. No Tapis call and no Tapis token: the Tapis outcome is still decided by an owner sync (reconcile).
+    // Records that may still hold (or be about to hold) a GPU, for maxConcurrentRuns. Not counted: terminal records,
+    // a result that is verified and acknowledged (the worker exits; only the Tapis confirmation is outstanding, and
+    // that waits for an owner sync, which may never come when WebODM imported the model on its own), and records
+    // whose worker lease ran out (the Tapis wall limit ends inside the lease, so nothing can still be running).
+    occupiesCapacity(r,now=Date.now()) {
+        if(TERMINAL.has(r.state) || !(r.lease_expires_at>now)) return false;
+        return !(r.state==='result_ready' && !r.ack_pending);
+    }
+    activeRuns(now=Date.now()) { return this.store.all().filter(r=>this.occupiesCapacity(r,now)).length; }
+    trackable(r,now=Date.now()) {
+        if(TERMINAL.has(r.state) || r.revoked || !r.worker_url || !this.sessions.has(r.uuid) || this.operations.has(r.uuid)) return false;
+        // Past the lease no worker can be running; stop polling (and retrying an ack to) one that is gone.
+        if(!(r.lease_expires_at>now)) return false;
+        // Nothing more to learn from a worker whose result or failure is already acknowledged.
+        return r.ack_pending || !(r.state==='result_ready' || r.worker_terminal);
+    }
+    async track() {
+        if(!this.store) return 0;
+        let polled=0;
+        for(const r of this.store.all()) {
+            if(!this.trackable(r)) continue;
+            try {
+                // Re-checked inside the queue: an owner sync may have finished the record while this one waited.
+                await this.serialize(r.uuid,async()=>{ if(!TERMINAL.has(r.state) && !r.revoked) await this.pollWorker(r); });
+                polled++;
+            } catch(error) { log('warn',`task ${r.uuid}: tracking poll failed: ${failureReason(error)}`); }
+        }
+        return polled;
+    }
+    startTracking() {
+        const seconds=Number(this.config.trackIntervalSeconds);
+        if(!this.store || !Number.isFinite(seconds) || seconds<=0 || this.trackTimer) return null;
+        this.trackTimer=setInterval(()=>{
+            // One pass at a time: artifact verification hashes the model and can outlast an interval.
+            if(this.tracking) return;
+            this.tracking=this.track().catch(()=>{}).then(()=>{ this.tracking=null; });
+        },seconds*1000);
+        if(this.trackTimer.unref) this.trackTimer.unref();
+        return this.trackTimer;
+    }
+    stopTracking() { if(this.trackTimer) clearInterval(this.trackTimer); this.trackTimer=null; }
     async owner(token) {
         if(!token) fail(401,'signin_required','Please sign in again.');
         let claims;
@@ -167,6 +211,9 @@ class SplatTasks {
         const p=this.nodeProfiles.get(r.profile_id);
         if(!p) fail(409,'invalid_profile',`Training profile ${r.profile_id} is no longer configured.`);
         return p;
+    }
+    hasConsole(r) {
+        try { regularFile(this.profile.outputRoot,r.run_id,'console.txt',this.config.maxLogBytes+4096); return true; } catch(_) { return false; }
     }
     // Why a failed run's worker died, when its console shows it ran out of memory; null otherwise.
     memoryFailure(r) {
@@ -212,13 +259,13 @@ class SplatTasks {
             return {status:200,record:existing};
         }
         const grantHash=verifyGrant(body.grant,body,owner,this.config);
-        if(this.store.all().filter(r=>!TERMINAL.has(r.state)).length>=this.config.maxConcurrentRuns) fail(429,'capacity','The GPU training profile is busy.');
+        if(this.activeRuns()>=this.config.maxConcurrentRuns) fail(429,'capacity','The GPU training profile is busy.');
         // Authenticate before opening inputs; a valid grant is bound to this manifest.
         const input=regularFile(this.profile.inputRoot,body.run_id,'input/webodm-input.json',64*1024*1024);
         if(await shaFile(input.file)!==body.manifest_sha256) fail(409,'input_changed','Training inputs changed.');
         // Recheck after async hashing so concurrent create requests cannot exceed capacity.
         if(this.store.all().some(r=>r.run_id===body.run_id)) return this.create(body,owner,token);
-        if(this.store.all().filter(r=>!TERMINAL.has(r.state)).length>=this.config.maxConcurrentRuns) fail(429,'capacity','The GPU training profile is busy.');
+        if(this.activeRuns()>=this.config.maxConcurrentRuns) fail(429,'capacity','The GPU training profile is busy.');
         const api=random();
         const {id:_id,label:_label,...node}=this.nodeProfiles.get(body.profile_id);
         const r={version:1,uuid:uuid(),owner,run_id:body.run_id,source_task_id:body.source_task_id,manifest_sha256:body.manifest_sha256,profile_id:body.profile_id,node,settings:body.settings,request_hash:requestHash,grant_hash:grantHash,state:'submitting',phase:'Submitting GPU worker',tapis_job_uuid:null,cancel_pending:false,api_hash:hash(api),lease_expires_at:Date.now()+this.config.workerLeaseSeconds*1000};
@@ -429,10 +476,15 @@ class SplatTasks {
             }
             else {
                 // A job without a remote (SLURM) id was aborted by Tapis itself and has no console to inspect.
+                // One with a SLURM id but neither a registered worker nor a console ended on LS6 before the worker
+                // started (for example a scheduler cancel), so there is nothing to inspect either.
                 const ran=Boolean(job.remoteJobId);
+                const started=ran && (Boolean(r.worker_url) || this.hasConsole(r));
                 const memory=ran?this.memoryFailure(r):null;
-                r.state='failed'; r.phase=memory?'Ran out of memory':ran?'GPU worker failed':'Aborted by Tapis before it ran';
-                r.error=memory || {code:'training_failed',message:`${ran?'The GPU training worker failed. Inspect its console output.':'Tapis aborted the GPU job before it ran.'}${detail?` Tapis: ${detail}`:''}`};
+                r.state='failed';
+                r.phase=memory?'Ran out of memory':started?'GPU worker failed':ran?'Ended on LS6 before the worker started':'Aborted by Tapis before it ran';
+                const why=started?'The GPU training worker failed. Inspect its console output.':ran?'LS6 ended the GPU job before the training worker started, so there is no training output. You can start the run again.':'Tapis aborted the GPU job before it ran.';
+                r.error=memory || {code:'training_failed',message:`${why}${detail?` Tapis: ${detail}`:''}`};
             }
             r.cancel_pending=false; r.revoked=true; this.sessions.delete(r.uuid); this.unreachable.delete(r.uuid);
         } else if(r.cancel_pending) { await this.stop(r,token); }
